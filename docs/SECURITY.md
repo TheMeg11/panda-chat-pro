@@ -10,10 +10,10 @@ limits are. It accompanies the 2026 security-audit remediation.
 | Another platform user | Room passwords, unguessable 256-bit invite tokens, exact-username-only search, per-room access control re-checked on every request |
 | A compromised server / hosting provider (DMs) | **E2EE for direct messages** — the server only stores ciphertext (see below) |
 | Session hijacking | HttpOnly cookies, sha256-hashed tokens at rest, ephemeral sessions revoked on page load, password change kills all sessions, 2FA (TOTP), new-device audit entries, per-session revoke |
-| CSRF | Origin checks hardened with `Sec-Fetch-Site`, opaque-origin rejection, Next.js Server Action origin checks |
-| Someone with your phone | Hidden-chat vault (device-local), decoy PIN, panic mode, self-destructing messages |
+| CSRF | Every mutation (`POST /api/actions/*`, uploads, WebSocket upgrade) requires a same-origin request: `Sec-Fetch-Site` first, `Origin` vs `Host` as fallback, opaque origins rejected |
+| Someone with your phone | Hidden-chat vault (PIN-gated), decoy PIN, panic mode, self-destructing messages |
 | Leaked backups | AES-256-GCM encrypted archives (PCENC1), dedicated key, tombstoned account deletions re-applied on restore |
-| Rate-limit bypass across replicas | Distributed Postgres-backed rate limiting (`rate_limit_buckets`) |
+| Brute force / spam | In-process rate limits on login, admin login, messages, files, GIFs, search, typing, vault PIN attempts and guest joins (v3 runs as a single instance on one SQLite volume) |
 
 ## Cryptography used (audited primitives only — nothing custom)
 
@@ -71,14 +71,15 @@ file by the maintenance loop.
 
 ## Vault, decoy PIN, panic mode
 
-- Hidden-chat membership lives ONLY in the device localStorage; the server has
-  no notion of "hidden".
-- The conversation list is fetched client-side (`/api/chats`, `no-store`) so
-  hidden chats never appear in the SSR HTML (audit §4.4 fix).
+- Hidden chats are stored per account (`hidden_rooms`) and removed from every
+  chat-list response; they are returned only by `verifyVault` after the PIN
+  (scrypt-hashed) matches, rate-limited to 8 attempts per 10 minutes.
+- The conversation list is only ever fetched as JSON (`/api/chats`, `no-store`);
+  the SPA shell (`index.html`) carries no user data at all.
 - Decoy PIN unlocks an **empty, ordinary vault** — indistinguishable from a
   device where nothing is hidden.
-- Panic mode: unlocking with the decoy PIN **wipes the vault locally** and
-  locks the session. An emergency wipe button lives in Account settings.
+- Panic mode: unlocking with the decoy PIN **deletes the hidden list on the
+  server** (on every device) and signs the current session out. An emergency wipe button lives in Account settings.
 
 ## Data minimization
 
@@ -113,7 +114,7 @@ instead of being faked.
 ## Secrets policy
 
 - `APP_SECRET` is **required** in production — the app refuses to boot without
-  it (no more DATABASE_URL-derived key fallback).
+  it (minimum 16 characters; there is no fallback key).
 - `BACKUP_ENCRYPTION_KEY` is the offline recovery key for backups; keep a copy
   somewhere safe outside the server.
 - `GIPHY_API_KEY` – optional: Giphy API key for the GIF picker (get a free key

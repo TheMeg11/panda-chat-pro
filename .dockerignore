@@ -1,0 +1,17 @@
+.git
+**/node_modules
+**/.next
+data
+server/data
+server/public/*
+!server/public/.gitkeep
+web/dist
+*.log
+.env
+.env.*
+!.env.example
+# legacy v2 (Next.js) sources are not part of the image
+src
+tests
+sql
+docs
