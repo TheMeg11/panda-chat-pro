@@ -1,12 +1,8 @@
 # CI workflow (manual installation required)
 
-The deployment token used for this release does not carry the `workflow`
-scope, so `.github/workflows/ci.yml` could not be pushed directly (GitHub
-rejects workflow files from tokens without that scope).
-
-**To activate CI, create `.github/workflows/ci.yml` in the repository with the
-content below** (via the GitHub web UI or a token with `workflow` scope), then
-commit. Everything else in this release is already pushed.
+Tokens without the `workflow` scope cannot push files under `.github/workflows/`.
+To enable CI, create `.github/workflows/ci.yml` with the content below, either in
+the GitHub web UI or with a token that has `workflow` scope.
 
 ```yaml
 name: CI
@@ -18,70 +14,42 @@ on:
     branches: [main]
 
 jobs:
-  quality:
-    name: Lint · Typecheck · Unit tests
+  test:
+    name: Build · Unit · End-to-end
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - name: ESLint
-        run: npm run lint
-      - name: TypeScript
-        run: npm run typecheck
-      - name: Unit tests
-        run: npm test
 
-  integration:
-    name: Integration tests (Postgres)
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: panda
-          POSTGRES_PASSWORD: panda
-          POSTGRES_DB: panda_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    env:
-      DATABASE_URL: postgresql://panda:panda@localhost:5432/panda_test
-      APP_SECRET: ci-secret-not-used-outside-tests-000000
-    steps:
-      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
-      - name: Init schema (sql/init.sql)
-        run: node -e "const{readFileSync}=require('fs');const pg=require('pg');(async()=>{const c=new pg.Client({connectionString:process.env.DATABASE_URL});await c.connect();await c.query(readFileSync('sql/init.sql','utf8'));await c.end();console.log('schema ready')})()"
-      - name: Run migrations (idempotency check)
-        run: node scripts/db-migrate.mjs
-      - name: Integration tests
-        run: npm test
+          cache-dependency-path: web/package-lock.json
 
-  build:
-    name: Production build
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: server/go.sum
+
+      - name: Install web dependencies
+        run: npm ci
+        working-directory: web
+
+      # builds the SPA (tsc + vite), go vet, go test, go build, then runs the
+      # HTTP-API, realtime/avatar and v2-migration suites on fresh servers
+      - name: Build & test
+        run: ./scripts/test-all.sh
+
+  docker:
+    name: Docker image
     runs-on: ubuntu-latest
-    env:
-      DATABASE_URL: postgresql://placeholder:placeholder@localhost:5432/placeholder
-      APP_SECRET: build-time-placeholder-secret-32-chars
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
       - name: Build
-        run: npm run build
+        run: docker build -t panda-chat:ci .
+      - name: Boot & health check
+        run: |
+          docker run -d --name pc -p 3000:3000 -e APP_SECRET=ci-secret-0123456789abcdef panda-chat:ci
+          for i in $(seq 30); do curl -fs localhost:3000/api/health && exit 0; sleep 1; done
+          docker logs pc; exit 1
 ```

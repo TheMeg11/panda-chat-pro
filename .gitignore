@@ -1,11 +1,9 @@
 # dependencies
 node_modules/
 
-# next.js build output
-.next/
-out/
+# build caches
+.cache/
 tsconfig.tsbuildinfo
-next-env.d.ts.bak
 
 # environment & secrets — NEVER commit
 .env
@@ -24,3 +22,14 @@ Thumbs.db
 *.sqlite
 *.db
 backups/
+
+# v3 — Go + SQLite stack
+# SPA build output (embedded into the Go binary; produced by `npm run build` in web/)
+server/public/*
+!server/public/.gitkeep
+web/dist/
+# local data dir (SQLite + avatars + files)
+data/
+server/data/
+/pandachat
+server/pandachat

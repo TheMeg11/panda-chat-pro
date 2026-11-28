@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f6f5ff" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0d1024" />
+    <meta name="application-name" content="Panda Chat" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Panda Chat" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="description" content="Private, realtime chat rooms and direct messages." />
+    <title>Panda Chat</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/icons/icon-32.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+    <!--BOOT-->
+    <script>
+      // Theme + palette before first paint (no flash of the wrong theme).
+      (function () {
+        function ls(k) { try { return localStorage.getItem(k); } catch (_) { return null; } }
+        function ck(k) { var m = document.cookie.match(new RegExp("(?:^|; )" + k + "=([^;]*)")); return m ? decodeURIComponent(m[1]) : null; }
+        var s = ls("pc-theme") || ck("pc-theme");
+        var d = s ? s === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
+        var p = ls("pc-palette") || ck("pc-palette");
+        var e = document.documentElement;
+        if (d) e.classList.add("dark");
+        e.style.colorScheme = d ? "dark" : "light";
+        if (p && p !== "lavender") e.setAttribute("data-palette", p);
+      })();
+      // Stale-chunk recovery after a redeploy: one guarded reload.
+      (function () {
+        var re = /Failed to fetch dynamically imported module|error loading dynamically imported module|Importing a module script failed|dynamically imported module/i;
+        function recover() {
+          try { var k = "pc-chunk-recovery"; var last = Number(sessionStorage.getItem(k) || 0); if (Date.now() - last < 20000) return; sessionStorage.setItem(k, String(Date.now())); } catch (_) {}
+          window.location.reload();
+        }
+        window.addEventListener("unhandledrejection", function (ev) { var m = ev && ((ev.reason && (ev.reason.message || ev.reason)) || ""); if (typeof m === "string" && re.test(m)) recover(); });
+        window.addEventListener("error", function (ev) { var m = (ev && ev.message) || ""; if (typeof m === "string" && re.test(m)) recover(); });
+      })();
+    </script>
+  </head>
+  <body class="min-h-dvh bg-canvas text-ink antialiased">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
