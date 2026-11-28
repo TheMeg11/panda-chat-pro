@@ -1,8 +1,11 @@
 /**
- * WebSocket client for the "push a hint, pull the data" protocol (server/ws.go).
+ * WebSocket client for the realtime protocol (server/ws.go): new messages and
+ * chat-list changes arrive WITH their data; anything else is a hint to pull.
  * One socket per tab, auto-reconnect with jittered backoff, re-subscribes after
  * every reconnect and emits {t:"reconnect"} so views re-pull anything missed.
  */
+import type { ChatMessage } from "./chat";
+
 export type Hint = {
   t: string;
   room?: string;
@@ -11,6 +14,22 @@ export type Hint = {
   on?: boolean;
   user?: string;
   online?: boolean;
+  /** "msg": state version + previous newest id + the message itself (v3.1).
+   *  "chats": the chat-list patch {id, at, uid, system, last}. */
+  sv?: number;
+  prev?: number;
+  m?: ChatMessage & {
+    at?: string;
+    uid?: string;
+    system?: boolean;
+    last?: { author: string; body: string; fileName: string | null };
+  };
+  /** "chats": the viewer's own read marker advanced */
+  read?: boolean;
+  /** "read": when the member read the room */
+  at?: string;
+  /** "online": members online in the room */
+  n?: number;
 };
 
 type Listener = (h: Hint) => void;

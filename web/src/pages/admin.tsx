@@ -3,6 +3,7 @@ import Link from "next/link";
 import { navigate, useLocation } from "next/navigation";
 import {
   Activity,
+  Crown,
   Database,
   Download,
   FileArchive,
@@ -52,6 +53,7 @@ type AUser = {
   lastLoginAt: string | null;
   avatarVersion: number;
   bio: string | null;
+  vip?: boolean;
   roomCount?: number;
 };
 type ARoom = {
@@ -165,6 +167,29 @@ function RoomFlags({ r }: { r: Pick<ARoom, "hasPassword" | "isLocked" | "isDisab
   );
 }
 
+type AdminAlert = { kind: string; at: string; count?: number; limit?: number } | null;
+
+/** Registration-surge alert raised by the sign-up breaker (signup_guard.go). */
+function AlertBanner({ alert }: { alert?: AdminAlert }) {
+  const { t, lang } = useI18n();
+  if (!alert || alert.kind !== "registrationSurge") return null;
+  return (
+    <div role="alert" className="notice notice-rose mb-6 flex flex-wrap items-start gap-3">
+      <TriangleAlert className="mt-0.5 size-4 shrink-0" />
+      <div className="min-w-0 flex-1">
+        <p className="font-bold">{t.admin.surgeTitle}</p>
+        <p className="mt-0.5 text-xs leading-relaxed">
+          {fmt(t.admin.surgeText, { n: formatNumber(alert.count ?? 0, lang), limit: formatNumber(alert.limit ?? 0, lang) })}{" "}
+          <LocalTime iso={alert.at} mode="relative" />
+        </p>
+      </div>
+      <ActionButton action={adminAction} fields={{ op: "alert.dismiss" }} className="btn btn-secondary btn-sm">
+        {t.admin.surgeDismiss}
+      </ActionButton>
+    </div>
+  );
+}
+
 /* ------------------------------------------------------------------ */
 /* overview                                                             */
 /* ------------------------------------------------------------------ */
@@ -178,6 +203,8 @@ type OverviewData = {
   recentUsers: AUser[];
   recentRooms: ARoom[];
   audit: Audit[];
+  alert?: AdminAlert;
+  vipUsers?: number;
 };
 
 function Overview({ base }: { base: string }) {
@@ -189,12 +216,14 @@ function Overview({ base }: { base: string }) {
   return (
     <>
       <PageHeader title={t.admin.overviewTitle} subtitle={t.admin.overviewSubtitle} />
+      <AlertBanner alert={d.alert} />
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
         <StatCard icon={Users} label={t.admin.statUsers} value={n(d.users.total)} hint={fmt(t.admin.statSuspended, { n: n(d.users.suspended) })} />
         <StatCard icon={MessagesSquare} label={t.admin.statRooms} value={n(d.rooms.total)} hint={fmt(t.admin.statDisabled, { n: n(d.rooms.disabled) })} tone="bg-lavender-soft text-accent-ink" />
         <StatCard icon={MessageCircle} label={t.admin.statMessages} value={n(d.messages.total)} hint={fmt(t.admin.statMessages24, { n: n(d.messages.day) })} tone="bg-mint-soft text-mint-ink" />
         <StatCard icon={Wifi} label={t.admin.statOnline} value={n(d.online)} hint={`${n(d.connections)} WebSocket`} tone="bg-mint-soft text-mint-ink" />
         <StatCard icon={Activity} label={t.admin.statSessions} value={n(d.sessions)} tone="bg-amber-soft text-amber-ink" />
+        <StatCard icon={Crown} label={t.admin.statVip} value={n(d.vipUsers ?? 0)} tone="bg-amber-soft text-amber-ink" />
       </div>
 
       <div className="mt-6 grid gap-6 lg:grid-cols-2">
@@ -328,7 +357,10 @@ function UsersPage({ base }: { base: string }) {
                     <div className="flex items-center gap-3">
                       <Avatar name={user.displayName} size={34} src={avatarSrc(user.id, user.avatarVersion)} />
                       <div className="min-w-0">
-                        <p className="max-w-52 truncate font-bold text-ink">{user.displayName}</p>
+                        <p className="flex max-w-52 items-center gap-1.5 truncate font-bold text-ink">
+                          <span className="truncate">{user.displayName}</span>
+                          {user.vip ? <span className="badge badge-amber">VIP</span> : null}
+                        </p>
                         <p className="text-xs text-muted" dir="ltr">
                           @{user.username}
                         </p>
@@ -389,6 +421,7 @@ function UserDetail({ base, id }: { base: string; id: string }) {
         actions={
           <div className="flex flex-wrap gap-1.5">
             {d.twofa ? <span className="badge badge-accent">2FA</span> : null}
+            {user.vip ? <span className="badge badge-amber">VIP</span> : null}
             <span className={`badge ${user.status === "active" ? "badge-mint" : "badge-rose"}`}>
               {user.status === "active" ? t.admin.statusActive : t.admin.statusSuspended}
             </span>
@@ -398,7 +431,7 @@ function UserDetail({ base, id }: { base: string; id: string }) {
 
       <div className="grid gap-6 lg:grid-cols-2">
         <Section title={t.admin.userPermissions} icon={ShieldCheck}>
-          <ActionForm key={`${user.status}|${user.maxRooms}`} action={adminAction} className="space-y-4 p-5">
+          <ActionForm key={`${user.status}|${user.maxRooms}|${user.vip ? 1 : 0}`} action={adminAction} className="space-y-4 p-5">
             <input type="hidden" name="op" value="user.update" />
             <input type="hidden" name="id" value={user.id} />
             <div>
@@ -426,6 +459,16 @@ function UserDetail({ base, id }: { base: string; id: string }) {
               />
               <p className="hint">{fmt(t.admin.roomLimitHint, { n: formatNumber(d.defaultMaxRooms, lang) })}</p>
             </div>
+            <label className="flex cursor-pointer items-center justify-between gap-6 rounded-xl border border-line bg-surface-2 p-3.5">
+              <span>
+                <span className="flex items-center gap-1.5 text-sm font-bold text-ink">
+                  <Crown className="size-4 text-amber-ink" />
+                  {t.admin.vipLabel}
+                </span>
+                <span className="mt-0.5 block text-xs leading-relaxed text-muted">{t.admin.vipHint}</span>
+              </span>
+              <input type="checkbox" name="vip" className="switch" defaultChecked={Boolean(user.vip)} />
+            </label>
             <SubmitButton className="btn btn-primary btn-sm">{t.admin.savePermissions}</SubmitButton>
           </ActionForm>
         </Section>
@@ -804,13 +847,16 @@ function RoomDetail({ base, id }: { base: string; id: string }) {
 /* platform settings                                                    */
 /* ------------------------------------------------------------------ */
 type SettingsData = {
-  settings: { registrationOpen: boolean; maintenanceMode: boolean; announcement: string; defaultMaxRooms: number; maxMessageLength: number; publicUrl: string };
+  settings: { registrationOpen: boolean; maintenanceMode: boolean; announcement: string; defaultMaxRooms: number; maxMessageLength: number; publicUrl: string; mediaPolicy?: "all" | "vip" };
   giphyConfigured: boolean;
   giphyFromEnv: boolean;
+  alert?: AdminAlert;
+  guard?: { powBits: number; minSeconds: number; ipHourly: number; ipDaily: number; subnetHourly: number; globalHourly: number };
+  voiceMaxMB?: number;
 };
 
 function PlatformPage() {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const res = useAdminView<SettingsData>("settings");
   const d = res.data;
   if (!d) return <Spinner />;
@@ -822,6 +868,7 @@ function PlatformPage() {
   return (
     <>
       <PageHeader title={t.admin.platformTitle} subtitle={t.admin.platformSubtitle} />
+      <AlertBanner alert={d.alert} />
       <ActionForm key={JSON.stringify(s)} action={adminAction} className="space-y-6">
         <input type="hidden" name="op" value="settings.update" />
         <Section title={t.admin.navPlatform} icon={SlidersHorizontal}>
@@ -851,6 +898,15 @@ function PlatformPage() {
             </div>
           </div>
         </Section>
+        <Section title={t.admin.mediaPolicy} icon={Crown} tone="bg-amber-soft text-amber-ink">
+          <div className="p-5">
+            <select name="mediaPolicy" className="input" defaultValue={s.mediaPolicy ?? "vip"}>
+              <option value="vip">{t.admin.mediaPolicyVip}</option>
+              <option value="all">{t.admin.mediaPolicyAll}</option>
+            </select>
+            <p className="hint">{fmt(t.admin.mediaPolicyHint, { mb: formatNumber(d.voiceMaxMB ?? 3, lang) })}</p>
+          </div>
+        </Section>
         <Section title={t.admin.announcement} icon={Megaphone} tone="bg-amber-soft text-amber-ink">
           <div className="p-5">
             <textarea name="announcement" className="input" rows={2} maxLength={280} defaultValue={s.announcement} dir="auto" />
@@ -865,6 +921,29 @@ function PlatformPage() {
         </Section>
         <SubmitButton className="btn btn-primary">{t.admin.saveSettings}</SubmitButton>
       </ActionForm>
+
+      {d.guard ? (
+        <Section title={t.admin.guardTitle} icon={ShieldCheck} tone="bg-sky-soft text-sky-ink" className="mt-6">
+          <dl className="grid grid-cols-2 gap-px bg-line sm:grid-cols-3">
+            {(
+              [
+                ["POW_BITS", d.guard.powBits],
+                ["REGISTER_MIN_SECONDS", d.guard.minSeconds],
+                ["REGISTER_IP_HOURLY", d.guard.ipHourly],
+                ["REGISTER_IP_DAILY", d.guard.ipDaily],
+                ["REGISTER_SUBNET_HOURLY", d.guard.subnetHourly],
+                ["REGISTER_GLOBAL_HOURLY", d.guard.globalHourly],
+              ] as Array<[string, number]>
+            ).map(([k, v]) => (
+              <div key={k} className="bg-surface px-5 py-3">
+                <dt className="font-mono text-[10px] text-muted">{k}</dt>
+                <dd className="mt-0.5 text-lg font-extrabold text-ink">{v === 0 && k === "REGISTER_GLOBAL_HOURLY" ? "off" : formatNumber(v, lang)}</dd>
+              </div>
+            ))}
+          </dl>
+          <p className="hint px-5 pb-4">{t.admin.guardHint}</p>
+        </Section>
+      ) : null}
 
       <Section title="GIPHY" icon={MessageCircle} tone="bg-mint-soft text-mint-ink" className="mt-6">
         <ActionForm action={adminAction} resetOnSuccess className="space-y-3 p-5">

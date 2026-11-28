@@ -12,7 +12,7 @@ import (
 )
 
 // AppVersion is shown in /api/health and the admin console.
-const AppVersion = "3.0.0"
+const AppVersion = "3.1.0"
 
 type Config struct {
 	Production        bool
@@ -35,6 +35,19 @@ type Config struct {
 	AdminPasswordHash string
 	AdminHost         string
 	AdminEnabled      bool
+
+	// media policy: "all" = everyone may send photos/videos/files/GIFs;
+	// "vip" = only VIP accounts may, everyone else sends text + voice.
+	MediaPolicy   string
+	VoiceMaxBytes int64
+
+	// sign-up guard (signup_guard.go)
+	PowBits              int
+	RegisterMinSeconds   int
+	RegisterIPHourly     int
+	RegisterIPDaily      int
+	RegisterSubnetHourly int
+	RegisterGlobalHourly int
 }
 
 var cfg *Config
@@ -114,6 +127,20 @@ func loadConfig() *Config {
 	c.TutorialEnabled = envBool("TUTORIAL_ENABLED", true)
 	c.AppURL = strings.TrimRight(strings.TrimSpace(os.Getenv("APP_URL")), "/")
 	c.GiphyKey = strings.TrimSpace(os.Getenv("GIPHY_API_KEY"))
+	c.MediaPolicy = "vip"
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("MEDIA_POLICY")), "all") {
+		c.MediaPolicy = "all"
+	}
+	c.VoiceMaxBytes = int64(envInt("VOICE_MAX_MB", 3, 1, 64)) * 1024 * 1024
+	if c.VoiceMaxBytes > c.FileMaxBytes {
+		c.VoiceMaxBytes = c.FileMaxBytes
+	}
+	c.PowBits = envInt("POW_BITS", 18, 0, 24)
+	c.RegisterMinSeconds = envInt("REGISTER_MIN_SECONDS", 3, 0, 60)
+	c.RegisterIPHourly = envInt("REGISTER_IP_HOURLY", 3, 1, 100000)
+	c.RegisterIPDaily = envInt("REGISTER_IP_DAILY", 10, 1, 100000)
+	c.RegisterSubnetHourly = envInt("REGISTER_SUBNET_HOURLY", 10, 1, 100000)
+	c.RegisterGlobalHourly = envInt("REGISTER_GLOBAL_HOURLY", 60, 0, 1000000)
 
 	c.AdminPath = strings.Trim(strings.TrimSpace(os.Getenv("ADMIN_PATH")), "/")
 	c.AdminUsername = strings.TrimSpace(os.Getenv("ADMIN_USERNAME"))

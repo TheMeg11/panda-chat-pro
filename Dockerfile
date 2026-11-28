@@ -33,9 +33,13 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=server /out/pandachat /usr/local/bin/pandachat
 COPY --from=server /out/data /data
+# GOMEMLIMIT is a *soft* cap: the Go GC works harder as RSS approaches it,
+# keeping the container small on Railway (billed per GB-minute). Measured:
+# ~11 MB idle, ~55 MB with 1000 open WebSockets, ~95 MB under chat load.
 ENV DATA_DIR=/data \
     PORT=3000 \
-    APP_ENV=production
+    APP_ENV=production \
+    GOMEMLIMIT=200MiB
 EXPOSE 3000
 # Runs as root on purpose: Railway volumes are mounted root-owned.
 CMD ["pandachat"]

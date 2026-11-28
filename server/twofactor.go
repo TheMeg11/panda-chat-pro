@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -223,8 +222,6 @@ func verifyPreAuthToken(token string) string {
 
 /* ---------------- captcha ---------------- */
 
-func captchaKey() []byte { return deriveKey(cfg.AppSecret, "panda-chat:captcha:v1") }
-
 var faDigits = []rune("۰۱۲۳۴۵۶۷۸۹")
 var arDigits = []rune("٠١٢٣٤٥٦٧٨٩")
 
@@ -253,43 +250,4 @@ func normalizeDigits(s string) string {
 		}
 	}
 	return b.String()
-}
-
-func makeCaptcha(fa bool) (string, string) {
-	a := 2 + int(randomBytes(1)[0])%11
-	b := 2 + int(randomBytes(1)[0])%11
-	payload := fmt.Sprintf("%d+%d.%d", a, b, nowMs()+15*60_000)
-	q := fmt.Sprintf("%d + %d", a, b)
-	if fa {
-		q = toFaDigits(q)
-	}
-	return q, payload + "." + hmacB64(captchaKey(), payload)
-}
-
-var sumRe = regexp.MustCompile(`^(\d+)\+(\d+)$`)
-
-// verifyCaptcha returns (ok, expired).
-func verifyCaptcha(token, answer string) (bool, bool) {
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return false, false
-	}
-	exp, err := strconv.ParseInt(parts[1], 10, 64)
-	m := sumRe.FindStringSubmatch(parts[0])
-	if err != nil || m == nil {
-		return false, false
-	}
-	if nowMs() > exp {
-		return false, true
-	}
-	if !hmac.Equal([]byte(parts[2]), []byte(hmacB64(captchaKey(), parts[0]+"."+parts[1]))) {
-		return false, false
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(normalizeDigits(answer)))
-	if err != nil {
-		return false, false
-	}
-	a, _ := strconv.Atoi(m[1])
-	b, _ := strconv.Atoi(m[2])
-	return n == a+b, false
 }

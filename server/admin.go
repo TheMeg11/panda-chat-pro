@@ -74,7 +74,11 @@ func init() {
 				}
 				mr = n
 			}
-			_, _ = db.Exec(`UPDATE users SET status=?, max_rooms=? WHERE id=?`, st, mr, u.ID)
+			vip := c.val("vip") == "on" || c.val("vip") == "1"
+			_, _ = db.Exec(`UPDATE users SET status=?, max_rooms=?, is_vip=? WHERE id=?`, st, mr, boolInt(vip), u.ID)
+			if vip != u.IsVIP {
+				hub.toUsers([]string{u.ID}, map[string]any{"t": "settings"}) // re-read features (media)
+			}
 			if st == "suspended" {
 				_, _ = db.Exec(`DELETE FROM sessions WHERE user_id=?`, u.ID)
 				hub.toUsers([]string{u.ID}, map[string]any{"t": "logout"})
@@ -176,9 +180,18 @@ func init() {
 				}
 			}
 			s.PublicURL = pu
+			if mp := c.val("mediaPolicy"); mp == "all" || mp == "vip" {
+				s.MediaPolicy = mp
+			}
+			if s.RegistrationOpen {
+				putSetting(alertKey, nil) // re-opening acknowledges a surge alert
+			}
 			saveSettings(s)
 			hub.toAll(map[string]any{"t": "settings"})
 			return done("settings", "", "")
+		case "alert.dismiss":
+			putSetting(alertKey, nil)
+			return done("settings", "alert", "")
 		case "giphy.update":
 			k := strings.TrimSpace(c.val("giphyKey"))
 			if len(k) > 200 {
@@ -223,7 +236,7 @@ func adminUserJSON(u *User) A {
 		mr = u.MaxRooms.Int64
 	}
 	return A{"id": u.ID, "username": u.Username, "displayName": u.DisplayName, "status": u.Status, "maxRooms": mr,
-		"createdAt": isoMs(u.CreatedAt), "lastLoginAt": isoNull(u.LastLoginAt), "avatarVersion": u.AvatarVersion, "bio": nullStr(u.Bio)}
+		"createdAt": isoMs(u.CreatedAt), "lastLoginAt": isoNull(u.LastLoginAt), "avatarVersion": u.AvatarVersion, "bio": nullStr(u.Bio), "vip": u.IsVIP}
 }
 
 func auditRows(limit int) []A {
@@ -280,6 +293,7 @@ func handleAdminAPI(w http.ResponseWriter, r *http.Request) {
 			"online":      users,
 			"connections": conns,
 			"recentUsers": recentUsers, "recentRooms": recentRooms, "audit": auditRows(8),
+			"alert": adminAlert(), "vipUsers": countQ(`SELECT COUNT(*) FROM users WHERE is_vip=1`),
 		})
 	case "users":
 		term := strings.TrimSpace(q.Get("q"))
@@ -410,7 +424,10 @@ func handleAdminAPI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, A{"room": j, "members": members, "messages": msgs})
 	case "settings":
 		s := getSettings()
-		writeJSON(w, 200, A{"settings": s, "giphyConfigured": giphyKey() != "", "giphyFromEnv": cfg.GiphyKey != ""})
+		writeJSON(w, 200, A{"settings": s, "giphyConfigured": giphyKey() != "", "giphyFromEnv": cfg.GiphyKey != "", "alert": adminAlert(),
+			"guard": A{"powBits": cfg.PowBits, "minSeconds": cfg.RegisterMinSeconds, "ipHourly": cfg.RegisterIPHourly, "ipDaily": cfg.RegisterIPDaily,
+				"subnetHourly": cfg.RegisterSubnetHourly, "globalHourly": cfg.RegisterGlobalHourly},
+			"voiceMaxMB": cfg.VoiceMaxBytes >> 20})
 	case "system":
 		users, conns := hub.stats()
 		writeJSON(w, 200, A{

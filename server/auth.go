@@ -28,6 +28,7 @@ type User struct {
 	DecoyPinHash  sql.NullString
 	PanicMode     bool
 	AvatarVersion int64
+	IsVIP         bool
 	CreatedAt     int64
 	LastLoginAt   sql.NullInt64
 	// session info (only for the current user)
@@ -36,12 +37,12 @@ type User struct {
 }
 
 const userCols = `u.id, u.username, u.display_name, u.password_hash, u.bio, u.status, u.max_rooms,
-	u.hidden_pin_hash, u.decoy_pin_hash, u.panic_mode, u.avatar_version, u.created_at, u.last_login_at`
+	u.hidden_pin_hash, u.decoy_pin_hash, u.panic_mode, u.avatar_version, u.is_vip, u.created_at, u.last_login_at`
 
 func scanUser(sc interface{ Scan(...any) error }, extra ...any) (*User, error) {
 	u := &User{}
 	dest := []any{&u.ID, &u.Username, &u.DisplayName, &u.PasswordHash, &u.Bio, &u.Status, &u.MaxRooms,
-		&u.HiddenPinHash, &u.DecoyPinHash, &u.PanicMode, &u.AvatarVersion, &u.CreatedAt, &u.LastLoginAt}
+		&u.HiddenPinHash, &u.DecoyPinHash, &u.PanicMode, &u.AvatarVersion, &u.IsVIP, &u.CreatedAt, &u.LastLoginAt}
 	if err := sc.Scan(append(dest, extra...)...); err != nil {
 		return nil, err
 	}

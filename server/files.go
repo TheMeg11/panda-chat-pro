@@ -128,8 +128,14 @@ func filePath(id string) string { return dataPath("files", id) }
 
 // storeFile streams the upload to disk (never fully into RAM), validates the
 // magic bytes and records metadata in SQLite.
-func storeFile(roomID, memberID string, f multipart.File, name, declared string, size int64) (*ChatFile, string) {
+// voiceOnly (media policy "vip", non-VIP sender): only audio up to
+// VOICE_MAX_MB is accepted — or, in an E2EE room, an encrypted blob the
+// client declares as a voice note (the server cannot look inside it).
+func storeFile(roomID, memberID string, f multipart.File, name, declared string, size int64, voiceOnly, encryptedVoice bool) (*ChatFile, string) {
 	limit := cfg.FileMaxBytes
+	if voiceOnly {
+		limit = cfg.VoiceMaxBytes
+	}
 	if size <= 0 {
 		return nil, "fileInvalid"
 	}
@@ -162,6 +168,9 @@ func storeFile(roomID, memberID string, f multipart.File, name, declared string,
 	mime := magic
 	if !inlineMimes[mime] {
 		mime = "application/octet-stream"
+	}
+	if voiceOnly && !strings.HasPrefix(mime, "audio/") && !(encryptedVoice && mime == "application/octet-stream") {
+		return nil, "mediaVipOnly"
 	}
 	id := newUUID()
 	tmp, err := os.CreateTemp(dataPath("tmp"), "up-*")

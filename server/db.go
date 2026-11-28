@@ -7,9 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/mattn/go-sqlite3"
 )
 
 var db *sql.DB
@@ -27,6 +28,7 @@ CREATE TABLE IF NOT EXISTS users (
   decoy_pin_hash TEXT,
   panic_mode INTEGER NOT NULL DEFAULT 0,
   avatar_version INTEGER NOT NULL DEFAULT 0,
+  is_vip INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   last_login_at INTEGER
 );
@@ -212,6 +214,9 @@ func openDBAt(path string) error {
 	if _, err := d.Exec(schemaSQL); err != nil {
 		return fmt.Errorf("schema: %w", err)
 	}
+	if err := migrate(d); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
 	// Small page cache per connection (~2 MB) — keeps RSS low on Railway.
 	_, _ = d.Exec("PRAGMA cache_size=-2000; PRAGMA temp_store=MEMORY;")
 	db = d
@@ -247,8 +252,23 @@ func boolInt(b bool) int {
 	return 0
 }
 
+// writeMu serialises explicit write transactions inside the process.
+// SQLite allows a single writer anyway; queueing here (Go's mutex hands off
+// fairly under contention) means waiting writers don't each pin a pooled
+// connection while polling SQLite's unfair busy handler — which used to starve
+// both other writers ("database is locked" after busy_timeout) and plain reads
+// (pool exhausted) under a burst of sign-ups.
+// Never do slow work (scrypt, network, file IO) inside fn.
+var writeMu sync.Mutex
+
 // tx runs fn inside an IMMEDIATE transaction.
-func tx(fn func(*sql.Tx) error) error {
+func tx(fn func(*sql.Tx) error) error { return txAfter(fn, nil) }
+
+// txAfter is tx plus a callback that runs after a successful commit while
+// the write lock is still held (keeps side effects in commit order).
+func txAfter(fn func(*sql.Tx) error, after func()) error {
+	writeMu.Lock()
+	defer writeMu.Unlock()
 	t, err := db.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
@@ -257,11 +277,55 @@ func tx(fn func(*sql.Tx) error) error {
 		_ = t.Rollback()
 		return err
 	}
-	return t.Commit()
+	if err := t.Commit(); err != nil {
+		return err
+	}
+	if after != nil {
+		after()
+	}
+	return nil
 }
 
 func countQ(q string, args ...any) int {
 	var n int
 	_ = db.QueryRow(q, args...).Scan(&n)
 	return n
+}
+
+// isUniqueViolation reports whether err is a SQLite UNIQUE / PRIMARY KEY
+// constraint failure (as opposed to e.g. "database is locked").
+func isUniqueViolation(err error) bool {
+	var se sqlite3.Error
+	if errors.As(err, &se) {
+		return se.ExtendedCode == sqlite3.ErrConstraintUnique || se.ExtendedCode == sqlite3.ErrConstraintPrimaryKey
+	}
+	return false
+}
+
+// migrate upgrades databases created by earlier v3 builds (and restored
+// backups) in place. Every step is idempotent.
+func migrate(d *sql.DB) error {
+	if !hasColumn(d, "users", "is_vip") {
+		if _, err := d.Exec(`ALTER TABLE users ADD COLUMN is_vip INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	_, err := d.Exec(`CREATE INDEX IF NOT EXISTS users_created_idx ON users(created_at);
+		CREATE INDEX IF NOT EXISTS messages_room_created_idx ON messages(room_id, created_at);`)
+	return err
+}
+
+func hasColumn(d *sql.DB, table, col string) bool {
+	rows, err := d.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var n string
+		if rows.Scan(&n) == nil && n == col {
+			return true
+		}
+	}
+	return false
 }

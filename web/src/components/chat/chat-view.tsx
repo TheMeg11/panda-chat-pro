@@ -187,7 +187,10 @@ export function ChatView({
   const [pendingFile, setPendingFile] = useState<File | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const dragDepthRef = useRef(0);
-  const maxFileBytes = (useAppMe().features.fileMaxMB ?? 15) * 1024 * 1024;
+  const appFeatures = useAppMe().features;
+  const maxFileBytes = (appFeatures.fileMaxMB ?? 15) * 1024 * 1024;
+  /** Media policy: photos/videos/files/GIFs may be VIP-only; text + voice always work. */
+  const canSendMedia = appFeatures.canSendMedia !== false;
   const [uploading, setUploading] = useState(false);
   const [retryable, setRetryable] = useState(false);
   /** v3 — live typing indicator: memberId → {name, until} */
@@ -460,10 +463,14 @@ export function ChatView({
     }
   };
 
-  /* v3 realtime — "push a hint, pull the data". The WebSocket only says
-     *something changed*; the snapshot endpoint stays the single source of
-     truth (?after=<lastId>&v=<stateVersion>). A slow safety poll runs only
-     while the socket is down (proxies that block WebSockets keep working). */
+  /* v3.1 realtime — a new message arrives WITH its data: it is applied
+     locally when the client provably has no gap (prev === our newest id and
+     the same state version). Anything else — reconnects, deletions, a missed
+     push — falls back to pulling the delta (?after=<lastId>&v=<stateVersion>),
+     which stays the single source of truth. Read receipts, online counts and
+     presence are applied from the event payload too: an open chat costs the
+     server nothing while idle. A slow safety poll runs only while the socket
+     is down (proxies that block WebSockets keep working). */
   const lostRef = useRef(false);
   const pullRef = useRef<() => Promise<void>>(async () => {});
   const seededRef = useRef(false);
@@ -472,6 +479,18 @@ export function ChatView({
     let busy = false;
     let again = false;
     let disposed = false;
+    const canRead = initial.me.role === "owner" || Boolean(initial.me.markRead);
+    let readTimer = 0;
+    /** Tell the server we've seen pushed messages (only while visible). */
+    const scheduleRead = () => {
+      if (!canRead || document.visibilityState !== "visible") return;
+      clearTimeout(readTimer);
+      readTimer = window.setTimeout(() => rt.send({ t: "read" }), 350);
+    };
+    const chime = () => {
+      const prefs = getNotifyPrefs();
+      if (prefs.sound && prefs.inChatSound && document.visibilityState === "visible") playSound(prefs.soundId, prefs.volume * 0.5);
+    };
     const pull = async () => {
       if (disposed || lostRef.current) return;
       if (busy) {
@@ -498,13 +517,7 @@ export function ChatView({
         const snap = (await res.json()) as ChatSnapshot;
         if (disposed) return;
         // Soft in-chat sound for messages from others (never on the first pull).
-        if (seededRef.current && !snap.reset) {
-          const incoming = snap.messages.some((m) => m.id > before && !m.mine && m.authorRole !== "system");
-          if (incoming) {
-            const prefs = getNotifyPrefs();
-            if (prefs.sound && prefs.inChatSound && document.visibilityState === "visible") playSound(prefs.soundId, prefs.volume * 0.5);
-          }
-        }
+        if (seededRef.current && !snap.reset && snap.messages.some((m) => m.id > before && !m.mine && m.authorRole !== "system")) chime();
         seededRef.current = true;
         apply(snap);
         setOffline(false);
@@ -519,19 +532,77 @@ export function ChatView({
       }
     };
     pullRef.current = pull;
+    /** Applies a pushed message; false → caller pulls instead. */
+    const applyPushed = (h: Hint): boolean => {
+      const raw = h.m;
+      if (!raw || busy || !seededRef.current || lostRef.current) return false;
+      if (raw.id <= lastIdRef.current) return true; // already have it (own POST response won the race)
+      if (h.sv !== versionRef.current || h.prev !== lastIdRef.current) return false;
+      const mine = raw.authorRole !== "system" && raw.memberId === initial.me.memberId;
+      const msg: ChatMessage = {
+        id: raw.id,
+        body: raw.body,
+        authorName: raw.authorName,
+        authorRole: raw.authorRole,
+        source: raw.source,
+        memberId: raw.memberId,
+        createdAt: raw.createdAt,
+        mine,
+        canDelete: raw.authorRole !== "system" && (mine || initial.me.role === "owner"),
+        file: raw.file,
+        gifId: raw.gifId,
+        replyTo: raw.replyTo,
+        encrypted: raw.encrypted,
+        expiresAt: raw.expiresAt,
+        ...(mine && raw.clientId ? { clientId: raw.clientId } : {}),
+      };
+      lastIdRef.current = msg.id;
+      setMessages((prev) => {
+        if (prev.some((x) => x.id === msg.id)) return prev;
+        if (msg.clientId) {
+          // our own optimistic echo → reconcile IN PLACE (same row key)
+          const i = prev.findIndex((x) => x.pending && x.clientId === msg.clientId);
+          if (i >= 0) {
+            const next = prev.slice();
+            next[i] = msg;
+            return ordered(next);
+          }
+        }
+        return ordered([...prev, msg]);
+      });
+      if (!mine && msg.authorRole !== "system") {
+        chime();
+        scheduleRead();
+      }
+      return true;
+    };
     const unsub = rt.subscribe(subTarget(endpoint, roomId));
     const off = rt.on((h: Hint) => {
       switch (h.t) {
         case "msg":
+          if (h.room === roomId && !applyPushed(h)) void pull();
+          break;
         case "online":
-          if (h.room === roomId) void pull();
+          if (h.room !== roomId) break;
+          if (typeof h.n === "number") {
+            const n = h.n;
+            setRoom((r) => (r.onlineCount === n ? r : { ...r, onlineCount: n }));
+          } else void pull();
           break;
         case "read":
-          // our own read receipts echo back — ignore them (no pull loop)
-          if (h.room === roomId && h.member !== initial.me.memberId) void pull();
+          // our own read receipts echo back — ignore them
+          if (h.room !== roomId || h.member === initial.me.memberId) break;
+          if (h.at) {
+            const at = h.at;
+            setRoom((r) => ({ ...r, peerLastReadAt: at }));
+          } else void pull();
           break;
         case "presence":
-          if (initial.room.direct && h.user && h.user === initial.room.peerId) void pull();
+          if (initial.room.direct && h.user && h.user === initial.room.peerId) {
+            const seen = new Date().toISOString();
+            setRoom((r) => ({ ...r, peerOnline: Boolean(h.online), peerLastSeenAt: seen }));
+            onPeerSeen?.(seen);
+          }
           break;
         case "kicked":
           if (h.room === roomId) void pull();
@@ -562,7 +633,7 @@ export function ChatView({
       if (rt.status !== "open") {
         if (ticks % 2 === 0) setOffline(true);
         void pull();
-      } else if (ticks % 12 === 0) void pull(); // ~once a minute keeps presence fresh
+      } else if (ticks % 60 === 0) void pull(); // every ~5 min: cheap consistency check
     }, 5000);
     const first = setTimeout(() => void pull(), 250);
     const onVisible = () => {
@@ -571,6 +642,7 @@ export function ChatView({
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       disposed = true;
+      clearTimeout(readTimer);
       clearInterval(iv);
       clearTimeout(first);
       document.removeEventListener("visibilitychange", onVisible);
@@ -784,6 +856,9 @@ export function ChatView({
         fileMime = file.type || "application/octet-stream";
         const form = new FormData();
         form.append("file", new File([uploadBlob], unlocked ? "encrypted.bin" : file.name, { type: unlocked ? "application/octet-stream" : file.type }));
+        // voice notes stay allowed under the VIP media policy; encrypted bytes
+        // are opaque, so the client declares them (server caps the size)
+        if (voiceOverride) form.append("kind", "voice");
         const upRes = await fetch(endpoint.replace(/\/messages$/, "/files"), { method: "POST", body: form, signal: AbortSignal.timeout(30_000) });
         const upData = (await upRes.json().catch(() => ({}))) as { id?: string; error?: string };
         if (!upRes.ok || !upData.id) {
@@ -1048,7 +1123,7 @@ export function ChatView({
   const composerLocked = room.isLocked && me.role === "guest";
 
   /* ---- v3 attachments: picker, drag & drop and clipboard paste share one path ---- */
-  const canAttach = !composerLocked && voice.phase === "idle" && !(room.e2eeEnabled && !e2eeUnlocked);
+  const canAttach = canSendMedia && !composerLocked && voice.phase === "idle" && !(room.e2eeEnabled && !e2eeUnlocked);
   const attachFile = (f: File | null | undefined) => {
     if (!f || f.size <= 0) return;
     if (f.size > maxFileBytes) {
@@ -1747,15 +1822,17 @@ export function ChatView({
                           setEmojiOpen(true);
                         }}
                       />
-                      <SheetItem
-                        icon={<Paperclip className="size-[18px]" />}
-                        label={t.chat.attach}
-                        onClick={() => {
-                          setSheetOpen(false);
-                          fileInputRef.current?.click();
-                        }}
-                      />
-                      {me.role !== "guest" && !room.e2eeEnabled ? (
+                      {canSendMedia ? (
+                        <SheetItem
+                          icon={<Paperclip className="size-[18px]" />}
+                          label={t.chat.attach}
+                          onClick={() => {
+                            setSheetOpen(false);
+                            fileInputRef.current?.click();
+                          }}
+                        />
+                      ) : null}
+                      {canSendMedia && me.role !== "guest" && !room.e2eeEnabled ? (
                         <SheetItem
                           icon={<ImagePlay className="size-[18px]" />}
                           label="GIF"
@@ -1802,20 +1879,22 @@ export function ChatView({
               >
                 <Smile className="size-[18px]" />
               </button>
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                disabled={composerLocked || sending}
-                className="btn btn-ghost btn-icon size-10 shrink-0 rounded-xl hidden md:inline-flex"
-                aria-label={t.chat.attach}
-                title={t.chat.attach}
-              >
-                <Paperclip className="size-[18px]" />
-              </button>
+              {canSendMedia ? (
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={composerLocked || sending}
+                  className="btn btn-ghost btn-icon size-10 shrink-0 rounded-xl hidden md:inline-flex"
+                  aria-label={t.chat.attach}
+                  title={t.chat.attach}
+                >
+                  <Paperclip className="size-[18px]" />
+                </button>
+              ) : null}
               </>
               ) : null}
               {/* GIFs: authenticated members of non-E2EE rooms only (API-side rule mirrored here). */}
-              {me.role !== "guest" && !room.e2eeEnabled && voice.phase === "idle" ? (
+              {canSendMedia && me.role !== "guest" && !room.e2eeEnabled && voice.phase === "idle" ? (
                 <button
                   type="button"
                   onClick={() => setGifOpen((v) => !v)}
@@ -1831,7 +1910,7 @@ export function ChatView({
                   triggers above or the mobile "+" sheet below. No trigger of
                   their own; they float above the composer. */}
               <EmojiPicker onPick={insertEmoji} open={emojiOpen} onOpenChange={setEmojiOpen} />
-              {me.role !== "guest" && !room.e2eeEnabled ? (
+              {canSendMedia && me.role !== "guest" && !room.e2eeEnabled ? (
                 <GifPicker onPick={(gifId) => void sendGif(gifId)} disabled={sending} open={gifOpen} onOpenChange={setGifOpen} />
               ) : null}
               {voice.phase === "idle" ? (

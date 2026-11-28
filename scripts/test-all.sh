@@ -17,10 +17,14 @@ if [ -z "${SKIP_BUILD:-}" ]; then
 fi
 
 fail=0
+# Functional suites create many accounts from one IP and test media in
+# general, so they run with relaxed sign-up limits and MEDIA_POLICY=all.
+# guard-test.mjs (below) runs with the strict production defaults instead.
+RELAXED="POW_BITS=8 REGISTER_MIN_SECONDS=0 REGISTER_IP_HOURLY=10000 REGISTER_IP_DAILY=10000 REGISTER_SUBNET_HOURLY=10000 REGISTER_GLOBAL_HOURLY=0 MEDIA_POLICY=all"
 run() { # name, command...
   local name=$1; shift
   local data; data=$(mktemp -d)
-  DATA_DIR=$data PORT=$PORT ADMIN_PATH=$PC_ADMIN_PATH ADMIN_USERNAME=admin ADMIN_PASSWORD=$PC_ADMIN_PASSWORD "$BIN" >"$data/server.log" 2>&1 &
+  env ${PC_ENV-$RELAXED} DATA_DIR=$data PORT=$PORT ADMIN_PATH=$PC_ADMIN_PATH ADMIN_USERNAME=admin ADMIN_PASSWORD=$PC_ADMIN_PASSWORD "$BIN" >"$data/server.log" 2>&1 &
   local pid=$!
   for _ in $(seq 50); do curl -fs "$PC_BASE/api/health" >/dev/null 2>&1 && break; sleep 0.1; done
   echo "=== $name"
@@ -31,5 +35,6 @@ run() { # name, command...
 run "HTTP API smoke"     python3 scripts/smoke.py
 run "Realtime + avatars" node scripts/realtime-test.mjs
 run "v2 → v3 migration"  node scripts/v2-import-test.mjs
+PC_ENV="" run "Sign-up guard + VIP media (production defaults)" node scripts/guard-test.mjs
 [ -z "${SKIP_SLOW:-}" ] && run "Attachments (≈3 min, real rate limits)" node scripts/media-test.mjs
 [ $fail = 0 ] && echo "ALL SUITES PASSED" || { echo "SOME SUITES FAILED"; exit 1; }

@@ -21,7 +21,7 @@ import { ActionForm, LocalTime, SubmitButton } from "@/components/ui";
 import type { DashboardChat } from "@/lib/rooms";
 import { cn } from "@/lib/utils";
 import { avatarSrc } from "@/lib/rooms";
-import { rt } from "@/lib/realtime";
+import { rt, type Hint } from "@/lib/realtime";
 
 type Props = {
   /** initial chats — empty by design (SSR privacy); the list loads from /api/chats */
@@ -63,6 +63,8 @@ export function ChatListPanel({ chats: initialChats, user, roomLimit, totalRooms
   // v2.3.0 — weak networks: after two failed syncs in a row, say so instead of
   // silently showing stale data (the list itself is kept as-is).
   const failsRef = useRef(0);
+  const chatsRef = useRef<DashboardChat[]>(initialChats);
+  const loadedRef = useRef(false);
   const [connLost, setConnLost] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -86,17 +88,18 @@ export function ChatListPanel({ chats: initialChats, user, roomLimit, totalRooms
         if (!res.ok) return;
         const data = (await res.json()) as { chats: DashboardChat[]; totalRooms: number };
         if (cancelled) return;
-        setChats(data.chats ?? []);
+        commit(data.chats ?? []);
         setTotalRooms(data.totalRooms ?? 0);
-        setUnread((data.chats ?? []).filter((c) => c.hasUnread).length);
         failsRef.current = 0;
         setConnLost(false);
-        window.dispatchEvent(new CustomEvent("pc:chats", { detail: data.chats ?? [] }));
       } catch {
         failsRef.current += 1;
         if (failsRef.current >= 2) setConnLost(true);
       } finally {
-        if (!cancelled) setLoaded(true);
+        if (!cancelled) {
+          setLoaded(true);
+          loadedRef.current = true;
+        }
         busy = false;
         if (again) {
           again = false;
@@ -104,15 +107,53 @@ export function ChatListPanel({ chats: initialChats, user, roomLimit, totalRooms
         }
       }
     };
+    // Every list change goes through commit(): state + the `pc:chats` event the
+    // notification runtime listens to.
+    const commit = (list: DashboardChat[]) => {
+      chatsRef.current = list;
+      setChats(list);
+      window.dispatchEvent(new CustomEvent("pc:chats", { detail: list }));
+    };
     const soon = () => {
       clearTimeout(debounce);
       debounce = window.setTimeout(() => void load(), 120);
     };
+    /** v3.1: new messages / reads arrive as patches — no /api/chats re-fetch. */
+    const patch = (h: Hint): boolean => {
+      const list = chatsRef.current;
+      const i = list.findIndex((c) => c.id === h.room);
+      if (i < 0 || !loadedRef.current) return false;
+      const c = list[i];
+      let next: DashboardChat;
+      if (h.read) {
+        if (!c.hasUnread && !c.unreadCount) return true;
+        next = { ...c, hasUnread: false, unreadCount: 0 };
+        commit(list.map((x, k) => (k === i ? next : x)));
+        return true;
+      }
+      const m = h.m!;
+      const own = Boolean(m.uid) && m.uid === user.id;
+      // the conversation open in a visible tab is being read right now
+      const open = !document.hidden && new RegExp(`^/dashboard/rooms/${c.id}(/|$)`).test(location.pathname);
+      next = {
+        ...c,
+        lastMessage: m.last ?? c.lastMessage,
+        lastActivityAt: m.at ?? c.lastActivityAt,
+        messagesCount: c.type === "room" ? c.messagesCount + 1 : c.messagesCount,
+      };
+      if (own) next = { ...next, hasUnread: false, unreadCount: 0 };
+      else if (!open && !m.system) next = { ...next, hasUnread: true, unreadCount: (c.unreadCount || 0) + 1 };
+      commit([next, ...list.slice(0, i), ...list.slice(i + 1)]); // newest activity first
+      return true;
+    };
     void load();
     const offHint = rt.on((h) => {
-      if (h.t === "chats" || h.t === "reconnect") soon();
+      if (h.t === "chats") {
+        if (h.room && (h.m || h.read) && patch(h)) return;
+        soon();
+      } else if (h.t === "reconnect") soon();
       else if (h.t === "presence" && h.user) {
-        setChats((list) => list.map((c) => (c.peerId === h.user ? { ...c, peerOnline: Boolean(h.online) } : c)));
+        commit(chatsRef.current.map((c) => (c.peerId === h.user ? { ...c, peerOnline: Boolean(h.online) } : c)));
       }
     });
     let lostTimer = 0;
@@ -142,7 +183,11 @@ export function ChatListPanel({ chats: initialChats, user, roomLimit, totalRooms
   useEffect(() => {
     const m = /^\/dashboard\/rooms\/([^/]+)/.exec(pathname);
     if (!m) return;
-    setChats((list) => list.map((c) => (c.id === m[1] && c.hasUnread ? { ...c, hasUnread: false, unreadCount: 0 } : c)));
+    setChats((list) => {
+      const next = list.map((c) => (c.id === m[1] && c.hasUnread ? { ...c, hasUnread: false, unreadCount: 0 } : c));
+      chatsRef.current = next;
+      return next;
+    });
   }, [pathname]);
   useEffect(() => setUnread(chats.filter((c) => c.hasUnread).length), [chats]);
 

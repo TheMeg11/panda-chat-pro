@@ -227,7 +227,9 @@ export function useVoiceRecorder() {
         // to the browser default before giving up.
         let rec: MediaRecorder;
         try {
-          rec = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+          // 32 kbps Opus is plenty for speech (~240 KB/min instead of ~1 MB/min at
+          // browser defaults) — 4× less storage, bandwidth and upload time.
+          rec = new MediaRecorder(stream, { ...(mimeType ? { mimeType } : {}), audioBitsPerSecond: 32_000 });
         } catch {
           rec = new MediaRecorder(stream);
         }

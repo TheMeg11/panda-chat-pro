@@ -1,11 +1,17 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
+	"io"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -138,13 +144,71 @@ func sameOrigin(r *http.Request) bool {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(v); err != nil {
+	h := w.Header()
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	buf := jsonBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer jsonBufPool.Put(buf)
+	if err := json.NewEncoder(buf).Encode(v); err != nil {
 		log.Println("[panda-chat] json encode:", err)
 	}
+	writeMaybeGzip(w, status, buf.Bytes())
 }
+
+var jsonBufPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+var gzipPool = sync.Pool{New: func() any { w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed); return w }}
+
+// writeMaybeGzip compresses bodies over ~1 KB when the client accepts gzip
+// (BestSpeed: chat JSON shrinks 4–6× for a few µs of CPU — egress is billed).
+func writeMaybeGzip(w http.ResponseWriter, status int, body []byte) {
+	h := w.Header()
+	h.Add("Vary", "Accept-Encoding")
+	if len(body) < 1024 || !acceptsEncoding(w, "gzip") {
+		h.Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
+		return
+	}
+	h.Set("Content-Encoding", "gzip")
+	h.Del("Content-Length")
+	w.WriteHeader(status)
+	gz := gzipPool.Get().(*gzip.Writer)
+	gz.Reset(w)
+	_, _ = gz.Write(body)
+	_ = gz.Close()
+	gzipPool.Put(gz)
+}
+
+// acceptsEncoding reads the request's Accept-Encoding stashed by withCache.
+func acceptsEncoding(w http.ResponseWriter, enc string) bool {
+	ae, _ := w.(interface{ acceptEncoding() string })
+	if ae == nil {
+		return false
+	}
+	for _, part := range strings.Split(ae.acceptEncoding(), ",") {
+		name, q, _ := strings.Cut(strings.TrimSpace(part), ";")
+		if strings.EqualFold(strings.TrimSpace(name), enc) && !strings.Contains(strings.ReplaceAll(q, " ", ""), "q=0") {
+			return true
+		}
+	}
+	return false
+}
+
+// aeWriter carries the request's Accept-Encoding to writeJSON without
+// changing every handler's signature. Unwrap keeps Hijack/Flush working
+// through http.ResponseController (WebSocket upgrades).
+type aeWriter struct {
+	http.ResponseWriter
+	ae string
+}
+
+func (a *aeWriter) acceptEncoding() string      { return a.ae }
+func (a *aeWriter) Unwrap() http.ResponseWriter { return a.ResponseWriter }
+func (a *aeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return http.NewResponseController(a.ResponseWriter).Hijack()
+}
+func (a *aeWriter) Flush() { _ = http.NewResponseController(a.ResponseWriter).Flush() }
 
 func jsonErr(w http.ResponseWriter, status int, code string) {
 	writeJSON(w, status, map[string]any{"error": code})
