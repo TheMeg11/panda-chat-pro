@@ -159,14 +159,11 @@ func init() {
 		if password != c.val("confirm") {
 			return fail("passwordMismatch")
 		}
-		if ok, expired := verifyCaptcha(c.val("captchaToken"), c.val("captchaAnswer")); !ok {
-			if expired {
-				return fail("captchaExpired")
-			}
-			return fail("captchaWrong")
+		if code := checkSignupChallenge(c); code != "" {
+			return fail(code)
 		}
-		if ok, _ := rateLimit("register:"+reqMeta(c.r).IP, 10, time.Hour); !ok {
-			return fail("rateLimited")
+		if code := checkSignupRate(reqMeta(c.r).IP); code != "" {
+			return fail(code)
 		}
 		if getUserByUsername(username) != nil {
 			return fail("usernameTaken")

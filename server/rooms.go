@@ -447,9 +447,12 @@ func listDashboardChats(r *http.Request, u *User, deviceHash string, includeHidd
 	}
 	ph, a := inList(ids)
 	last := map[string]*LastMessage{}
-	lr, err := db.Query(`SELECT m.room_id, m.author_name, m.body, m.file_name, m.gif_id, m.encrypted FROM messages m
-		JOIN (SELECT room_id, MAX(id) AS mid FROM messages WHERE room_id IN (`+ph+`) AND deleted_at IS NULL
-		      AND NOT (author_role='system' AND body='dmCreated') GROUP BY room_id) t ON t.mid=m.id`, a...)
+	// Newest visible message per room: a backwards index walk that stops at
+	// the first hit (the old GROUP BY/MAX scanned every message of every room).
+	lr, err := db.Query(`SELECT m.room_id, m.author_name, m.body, m.file_name, m.gif_id, m.encrypted FROM messages m WHERE m.id IN (
+		SELECT (SELECT x.id FROM messages x WHERE x.room_id=rr.id AND x.deleted_at IS NULL
+		        AND NOT (x.author_role='system' AND x.body='dmCreated') ORDER BY x.id DESC LIMIT 1)
+		FROM rooms rr WHERE rr.id IN (`+ph+`))`, a...)
 	if err == nil {
 		for lr.Next() {
 			var rid, author, body string
@@ -458,25 +461,19 @@ func listDashboardChats(r *http.Request, u *User, deviceHash string, includeHidd
 			if lr.Scan(&rid, &author, &body, &fileName, &gif, &enc) != nil {
 				continue
 			}
-			if gif.Valid && body == "" {
-				body = "GIF"
-			}
-			lm := &LastMessage{Author: author, Body: body}
-			if enc || strings.HasPrefix(body, "e2ee.v1.") {
-				lm.Body = "🔒 E2EE"
-			} else if fileName.Valid {
-				fn := fileName.String
-				lm.FileName = &fn
-			}
+			lm := previewFor(body, fileName, gif, enc)
+			lm.Author = author
 			last[rid] = lm
 		}
 		lr.Close()
 	}
 	unread := map[string]int{}
 	ua := []any{nowMs(), hash, u.ID}
-	uq := `SELECT rm.room_id, (SELECT COUNT(*) FROM messages m WHERE m.room_id=rm.room_id AND m.deleted_at IS NULL AND m.author_role<>'system'
-			AND (m.member_id IS NULL OR m.member_id<>rm.id) AND (m.expires_at IS NULL OR m.expires_at>?)
-			AND m.created_at > COALESCE(rm.last_read_at, rm.created_at))
+	// Unread counter: range scan over messages_room_created_idx, capped at
+	// 100 (the UI shows "99+") so a huge backlog can't make it expensive.
+	uq := `SELECT rm.room_id, (SELECT COUNT(*) FROM (SELECT 1 FROM messages m WHERE m.room_id=rm.room_id
+			AND m.created_at > COALESCE(rm.last_read_at, rm.created_at) AND m.deleted_at IS NULL AND m.author_role<>'system'
+			AND (m.member_id IS NULL OR m.member_id<>rm.id) AND (m.expires_at IS NULL OR m.expires_at>?) LIMIT 100))
 		FROM room_members rm WHERE rm.status='active' AND (rm.device_hash=? OR rm.user_id=?`
 	if deviceHash != "" {
 		uq += ` OR rm.device_hash=?`

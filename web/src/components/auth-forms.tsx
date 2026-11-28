@@ -1,62 +1,71 @@
 "use client";
 
-import { useActionState, useEffect, useRef, useState } from "react";
+import { useActionState, useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { RefreshCw } from "lucide-react";
 import { login2faAction, loginAction, registerAction } from "@/app/actions/auth";
 import { confirmPasswordResetAction } from "@/app/actions/password-reset";
 import { useI18n } from "./i18n-provider";
 import { errorText, tr } from "@/lib/i18n";
-import { ActionForm, PasswordInput, SubmitButton } from "./ui";
+import { ActionForm, PasswordInput, SubmitButton, useFormState } from "./ui";
+import { solvePow } from "@/lib/pow";
 import type { ActionState } from "@/lib/utils";
 
+type Challenge = { question: string; token: string; pow?: { salt: string; bits: number }; minSeconds?: number };
+/** Errors that leave the challenge token unused (form validation, "too fast"). */
+const KEEP_CHALLENGE = new Set(["tooFast", "displayNameInvalid", "usernameInvalid", "passwordShort", "passwordMismatch", "maintenance"]);
+
 /**
- * v1.8.0 — built-in math CAPTCHA for the register form. A fresh challenge is
- * fetched from /api/captcha (locale-aware digits); the signed token
- * and the user's answer travel with the form and are verified server-side.
+ * Sign-up bot protection (Layer 1), client side:
+ *  - math question; the answer is sealed (encrypted) inside the token,
+ *  - proof-of-work solved in a Web Worker while the user types (powNonce),
+ *  - an invisible honeypot field ("website") that only bots fill in,
+ *  - the server also enforces a minimum fill-in time and per-IP/subnet limits.
+ * A used token is burnt server-side, so any error that consumed it fetches a
+ * fresh challenge automatically.
  */
 function CaptchaField() {
   const { t } = useI18n();
-  const [challenge, setChallenge] = useState<{ question: string; token: string } | null>(null);
+  const { state } = useFormState();
+  const [challenge, setChallenge] = useState<Challenge | null>(null);
+  const [nonce, setNonce] = useState("");
   const [loading, setLoading] = useState(true);
+  const answerRef = useRef<HTMLInputElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
-  const load = () => {
-    // Re-run the fetch effect by reusing the same loader logic inline.
+  const load = useCallback(async () => {
+    abortRef.current?.abort();
+    const ac = new AbortController();
+    abortRef.current = ac;
     setLoading(true);
-    void (async () => {
-      try {
-        const res = await fetch("/api/captcha", { cache: "no-store" });
-        if (!res.ok) throw new Error(String(res.status));
-        const data = (await res.json()) as { question: string; token: string };
-        setChallenge(data);
-      } catch {
-        /* offline — keep the previous challenge */
-      } finally {
-        setLoading(false);
-      }
-    })();
-  };
-
-  useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      setLoading(true);
-      try {
-        const res = await fetch("/api/captcha", { cache: "no-store" });
-        if (!res.ok) throw new Error(String(res.status));
-        const data = (await res.json()) as { question: string; token: string };
-        if (!cancelled) setChallenge(data);
-      } catch {
-        /* offline — the field stays in its loading state */
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
+    setNonce("");
+    try {
+      const res = await fetch("/api/captcha", { cache: "no-store", signal: ac.signal });
+      if (!res.ok) throw new Error(String(res.status));
+      const data = (await res.json()) as Challenge;
+      if (ac.signal.aborted) return;
+      setChallenge(data);
+      setLoading(false);
+      if (answerRef.current) answerRef.current.value = "";
+      const n = data.pow ? await solvePow(data.pow.salt, data.pow.bits, ac.signal) : "0";
+      if (!ac.signal.aborted) setNonce(n);
+    } catch {
+      /* offline / aborted — keep the previous challenge */
+      if (!ac.signal.aborted) setLoading(false);
+    }
   }, []);
 
+  useEffect(() => {
+    void load();
+    return () => abortRef.current?.abort();
+  }, [load]);
+
+  // A failed submit that burnt the token → new question + new proof-of-work.
+  useEffect(() => {
+    if (state.error && !KEEP_CHALLENGE.has(state.error)) void load();
+  }, [state, load]);
+
+  const solving = Boolean(challenge?.pow) && !nonce;
   return (
     <div>
       <label className="label" htmlFor="captcha-answer">
@@ -71,6 +80,7 @@ function CaptchaField() {
           {loading || !challenge ? "…" : challenge.question}
         </span>
         <input
+          ref={answerRef}
           id="captcha-answer"
           name="captchaAnswer"
           className="input h-10 flex-1"
@@ -84,7 +94,7 @@ function CaptchaField() {
         />
         <button
           type="button"
-          onClick={load}
+          onClick={() => void load()}
           className="btn btn-ghost btn-icon h-10 w-10 shrink-0"
           aria-label={t.auth.captchaRefresh}
           title={t.auth.captchaRefresh}
@@ -93,9 +103,17 @@ function CaptchaField() {
           <RefreshCw className={loading ? "size-4 animate-spin" : "size-4"} />
         </button>
       </div>
-      {/* the signed token rides along hidden — verified server-side */}
+      {/* sealed token + proof-of-work ride along hidden — verified server-side */}
       <input type="hidden" name="captchaToken" value={challenge?.token ?? ""} />
-      <p className="hint">{t.auth.captchaHint}</p>
+      <input type="hidden" name="powNonce" value={nonce} data-pow-pending={solving ? "1" : undefined} />
+      {/* honeypot: invisible to people and screen readers, irresistible to form-filling bots */}
+      <div aria-hidden="true" style={{ position: "absolute", left: "-10000px", width: 1, height: 1, overflow: "hidden" }}>
+        <label>
+          Website
+          <input type="text" name="website" tabIndex={-1} autoComplete="off" defaultValue="" />
+        </label>
+      </div>
+      <p className="hint">{solving ? t.auth.powChecking : t.auth.captchaHint}</p>
     </div>
   );
 }
@@ -344,6 +362,12 @@ export function RegisterForm() {
     if (pw && cf && cf.value.length > 0 && pw.value !== cf.value) {
       setPwError(t.errors.passwordMismatch);
       cf.focus();
+      return false;
+    }
+    // the proof-of-work normally finishes long before the user does — but
+    // never submit without it (the server would reject the attempt)
+    if (form.querySelector("input[name=powNonce][data-pow-pending]")) {
+      setPwError(t.auth.powPending);
       return false;
     }
     setPwError(null);

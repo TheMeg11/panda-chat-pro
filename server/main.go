@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"io/fs"
 	"log"
+	"mime"
 	"net/http"
 	"os"
 	"os/signal"
 	"path"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -38,6 +40,9 @@ func withCache(next http.Handler) http.Handler {
 		h.Set("Permissions-Policy", "camera=(), geolocation=(), microphone=(self)")
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			h.Set("Cache-Control", "no-store")
+		}
+		if ae := r.Header.Get("Accept-Encoding"); ae != "" {
+			w = &aeWriter{ResponseWriter: w, ae: ae}
 		}
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -144,6 +149,9 @@ func spaHandler() http.Handler {
 					} else {
 						w.Header().Set("Cache-Control", "public, max-age=3600")
 					}
+					if servePrecompressed(w, r, sub, strings.TrimPrefix(p, "/")) {
+						return
+					}
 					files.ServeHTTP(w, r)
 					return
 				}
@@ -187,7 +195,40 @@ func spaHandler() http.Handler {
 		if isAdmin || strings.HasPrefix(p, "/r/") || strings.HasPrefix(p, "/dashboard") {
 			h.Set("X-Robots-Tag", "noindex, nofollow")
 		}
-		w.WriteHeader(status)
-		_, _ = w.Write(html)
+		writeMaybeGzip(w, status, html)
 	})
+}
+
+// servePrecompressed sends the build-time .br / .gz twin of an asset when
+// the browser accepts it. Returns false to fall back to the plain file.
+func servePrecompressed(w http.ResponseWriter, r *http.Request, sub fs.FS, name string) bool {
+	if _, err := fs.Stat(sub, name+".gz"); err == nil {
+		// every variant of a compressible asset must carry Vary, including the
+		// identity one, or a shared cache could hand it to the wrong client
+		w.Header().Set("Vary", "Accept-Encoding")
+	}
+	for _, enc := range [...]struct{ name, ext string }{{"br", ".br"}, {"gzip", ".gz"}} {
+		if !acceptsEncoding(w, enc.name) {
+			continue
+		}
+		data, err := fs.ReadFile(sub, name+enc.ext)
+		if err != nil {
+			continue
+		}
+		h := w.Header()
+		ct := mime.TypeByExtension(path.Ext(name))
+		if ct == "" {
+			ct = "application/octet-stream"
+		}
+		h.Set("Content-Type", ct)
+		h.Set("Content-Encoding", enc.name)
+		h.Set("Content-Length", strconv.Itoa(len(data)))
+		if r.Method == http.MethodHead {
+			w.WriteHeader(200)
+			return true
+		}
+		_, _ = w.Write(data)
+		return true
+	}
+	return false
 }

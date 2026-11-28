@@ -5,7 +5,7 @@ realtime) serving a **React 19 + Vite + Tailwind CSS 4** single-page app.
 
 Live instance: [chat.kanar.ir](https://chat.kanar.ir)
 
-> **v3.0.0** replaces the v2 stack (Next.js + PostgreSQL). Upgrading an existing
+> **v3.1.0** (VIP media policy, sign-up bot protection, push-based realtime) builds on **v3.0.0**, which replaced the v2 stack (Next.js + PostgreSQL). Upgrading an existing
 > deploy? See [Migrating from v2](#migrating-from-v2) — your data comes along.
 
 ## Features
@@ -120,19 +120,28 @@ again), 2FA enrolment and profile pictures. The Postgres database is no longer u
 | `STORAGE_QUOTA_MB`      | –        | Storage size that triggers pruning (default 800)                  |
 | `AUDIT_TTL_DAYS` / `IP_RETENTION_DAYS` | – | Retention windows (90 / 30)                              |
 | `E2EE_ENABLED` / `TUTORIAL_ENABLED` | – | Feature flags (default on)                                  |
+| `MEDIA_POLICY`          | –        | `vip` (default): only VIP accounts send photos/videos/GIFs/files, everyone else text + voice. `all`: everyone. Overridable in the admin panel. |
+| `VOICE_MAX_MB`          | –        | Max voice-note size for non-VIP senders (default 3, ≤ `FILES_MAX_MB`) |
+| `POW_BITS`              | –        | Sign-up proof-of-work difficulty (default 18 ≈ 0.1–0.5 s in a browser; 0–24). Rises automatically under load. |
+| `REGISTER_MIN_SECONDS`  | –        | Minimum time between loading the form and submitting it (default 3) |
+| `REGISTER_IP_HOURLY` / `REGISTER_IP_DAILY` | – | Sign-ups per IP (3 / 10)                              |
+| `REGISTER_SUBNET_HOURLY` | –       | Sign-ups per /24 (IPv4) or /48 (IPv6) per hour (default 10)       |
+| `REGISTER_GLOBAL_HOURLY` | –       | Breaker: more sign-ups than this per hour closes registration and alerts the admin (default 60, 0 = off) |
 
 ## Tests
 
 ```bash
 cd server && go test ./...       # unit: crypto, TOTP (RFC 4226 vectors), backups, avatars, v2 helpers
 cd web && npm run typecheck
-./scripts/test-all.sh            # builds everything, then runs 3 end-to-end suites on fresh servers
+./scripts/test-all.sh            # builds everything, then runs the end-to-end suites on fresh servers
 ```
 
-`test-all.sh` runs three suites:
+`test-all.sh` runs these suites:
 - **HTTP API smoke:** auth, rooms, DMs, guests, files and admin.
 - **Realtime:** WebSocket subscribe, typing, message hints, read receipts and presence, plus avatar normalisation.
 - **v2 → v3 migration:** builds a real v2-format encrypted backup, restores it and signs in as a migrated user.
+- **Sign-up guard + VIP media:** runs on production defaults. Covers proof-of-work, the honeypot, the too-fast check, token replay, per-IP limits, voice-only uploads for non-VIP users and an admin granting VIP.
+- **Attachments** (slow, skipped with `SKIP_SLOW=1`): every media type end to end.
 
 ## Security model
 
@@ -142,5 +151,10 @@ The full threat model is in [docs/SECURITY.md](docs/SECURITY.md).
 - TOTP secrets: AES-256-GCM with a key derived from `APP_SECRET`. A TOTP step is accepted only once.
 - Backups: AES-256-GCM (`PCENC1`) encrypted archives, downloaded and restored from the admin panel
 - Uploads: magic-byte sniffing, size cap, MIME allow-list, hard delete after 24 h
+- Sign-up (Layer 1 bot protection), with no third-party captcha:
+  - math question whose answer is sealed with AES-GCM in a single-use token;
+  - SHA-256 proof-of-work solved in a Web Worker;
+  - honeypot field and minimum fill-in time;
+  - per-IP, per-subnet and global hourly limits. The global limit auto-closes registration and alerts the admin.
 - WebSocket: same-origin check and cookie auth. Room subscriptions are re-authorised per member.
 - Exact-username search only, rate-limited. Rate limits on messages, files, GIFs, typing and vault attempts.

@@ -25,7 +25,7 @@ func langFor(r *http.Request) string {
 
 func userJSON(u *User) A {
 	return A{"id": u.ID, "username": u.Username, "displayName": u.DisplayName, "bio": nullStr(u.Bio),
-		"avatarVersion": u.AvatarVersion, "createdAt": isoMs(u.CreatedAt), "persistent": u.Persistent}
+		"avatarVersion": u.AvatarVersion, "createdAt": isoMs(u.CreatedAt), "persistent": u.Persistent, "vip": u.IsVIP}
 }
 
 func onboardingState(u *User) any {
@@ -52,7 +52,8 @@ func handleMe(w http.ResponseWriter, r *http.Request) {
 		"version": AppVersion,
 		"settings": A{"registrationOpen": s.RegistrationOpen, "maintenanceMode": s.MaintenanceMode, "announcement": s.Announcement,
 			"maxMessageLength": s.MaxMessageLength},
-		"features":  A{"e2ee": cfg.E2EEEnabled, "tutorial": cfg.TutorialEnabled, "fileMaxMB": cfg.FileMaxBytes >> 20},
+		"features": A{"e2ee": cfg.E2EEEnabled, "tutorial": cfg.TutorialEnabled, "fileMaxMB": cfg.FileMaxBytes >> 20,
+			"voiceMaxMB": cfg.VoiceMaxBytes >> 20, "mediaPolicy": s.MediaPolicy, "canSendMedia": mediaAllowed(r)},
 		"user":      nil,
 		"adminHost": isAdminHost(r),
 	}
@@ -384,8 +385,11 @@ func handleUserSearch(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleCaptcha(w http.ResponseWriter, r *http.Request) {
-	q, t := makeCaptcha(langFor(r) == "fa")
-	writeJSON(w, 200, A{"question": q, "token": t})
+	if ok, _ := rateLimit("captcha:"+reqMeta(r).IP, 40, 10*time.Minute); !ok {
+		jsonErr(w, 429, "rateLimited")
+		return
+	}
+	writeJSON(w, 200, makeCaptcha(langFor(r) == "fa"))
 }
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -464,6 +468,10 @@ func giphyKey() string {
 func handleGifSearch(w http.ResponseWriter, r *http.Request) {
 	u := requireAPIUser(w, r)
 	if u == nil {
+		return
+	}
+	if !mediaAllowed(r) {
+		jsonErr(w, 403, "mediaVipOnly")
 		return
 	}
 	if ok, _ := rateLimit("gifsearch:"+u.ID, 20, time.Minute); !ok {

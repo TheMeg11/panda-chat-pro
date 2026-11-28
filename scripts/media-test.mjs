@@ -4,6 +4,16 @@
 // guest uploads. Usage: PC_BASE=http://127.0.0.1:8090 node scripts/media-test.mjs
 import { randomBytes } from "node:crypto";
 import zlib from "node:zlib";
+import { createHash } from "node:crypto";
+/** Sign-up proof-of-work (see server/signup_guard.go): SHA-256(salt:nonce) with `bits` leading zero bits. */
+const powNonce = (cap) => {
+  if (!cap.pow || !cap.pow.bits) return "0";
+  const lz = (b) => { let z = 0; for (const x of b) { if (x === 0) { z += 8; continue; } return z + Math.clz32(x) - 24; } return z; };
+  for (let n = 0; ; n++) if (lz(createHash("sha256").update(`${cap.pow.salt}:${n}`).digest()) >= cap.pow.bits) return String(n);
+};
+/** Honour the server's minimum form time (REGISTER_MIN_SECONDS). */
+const capWait = (cap) => new Promise((r) => setTimeout(r, (cap.minSeconds ?? 0) * 1000 + (cap.minSeconds ? 150 : 0)));
+
 
 const B = process.env.PC_BASE ?? "http://127.0.0.1:8090";
 let fails = 0;
@@ -27,7 +37,8 @@ class C {
 const solve = (q) => String((q.match(/\d+/g) ?? []).map(Number).reduce((a, b) => a + b, 0));
 async function register(c, u) {
   const cap = (await c.req("GET", "/api/captcha")).json;
-  return c.act("register", { username: u, displayName: u, password: "password123", confirm: "password123", captchaToken: cap.token, captchaAnswer: solve(cap.question), remember: "on" });
+  await capWait(cap);
+  return c.act("register", { username: u, displayName: u, password: "password123", confirm: "password123", captchaToken: cap.token, captchaAnswer: solve(cap.question), powNonce: powNonce(cap), remember: "on" });
 }
 function png(w, h) {
   const t = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });

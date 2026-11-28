@@ -81,6 +81,7 @@ func runMaintenance() int64 {
 	}
 	cleanupOrphanFiles()
 	sweepRateLimits()
+	sweepUsedCaptchas()
 	return total
 }
 

@@ -1,5 +1,19 @@
 import json, re, sys, urllib.request, urllib.parse, http.cookiejar, uuid
-import os
+import os, hashlib, time
+
+def pow_nonce(cap):
+    """Sign-up proof-of-work (server/signup_guard.go)."""
+    pw = cap.get("pow") or {}
+    bits, salt = pw.get("bits", 0), pw.get("salt", "")
+    time.sleep(cap.get("minSeconds", 0))
+    if not bits:
+        return "0"
+    n = 0
+    while True:
+        d = hashlib.sha256(f"{salt}:{n}".encode()).digest()
+        if int.from_bytes(d, "big") >> (256 - bits) == 0:
+            return str(n)
+        n += 1
 B=os.environ.get("PC_BASE","http://127.0.0.1:8090")
 class C:
     def __init__(s):
@@ -29,7 +43,7 @@ def check(label, cond, extra=""):
     if not cond: fails+=1
 def register(c, u):
     code, cap = c.req("GET","/api/captcha")
-    r=c.act("register", username=u, displayName=u.title(), password="password123", confirm="password123", captchaToken=cap["token"], captchaAnswer=solve(cap["question"]), remember="on")
+    r=c.act("register", username=u, displayName=u.title(), password="password123", confirm="password123", captchaToken=cap["token"], captchaAnswer=solve(cap["question"]), powNonce=pow_nonce(cap), remember="on")
     return r, cap
 a=C(); b=C(); g=C()
 code,h=a.req("GET","/api/health"); check("health", code==200 and h["ok"], h)

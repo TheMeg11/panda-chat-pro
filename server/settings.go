@@ -14,6 +14,8 @@ type PlatformSettings struct {
 	DefaultMaxRooms  int    `json:"defaultMaxRooms"`
 	MaxMessageLength int    `json:"maxMessageLength"`
 	PublicURL        string `json:"publicUrl"`
+	// MediaPolicy: "all" | "vip" (default from MEDIA_POLICY, switchable in the panel)
+	MediaPolicy string `json:"mediaPolicy"`
 }
 
 var defaultSettings = PlatformSettings{
@@ -58,8 +60,13 @@ func getSettings() PlatformSettings {
 				_ = json.Unmarshal([]byte(v), &s.MaxMessageLength)
 			case "publicUrl":
 				_ = json.Unmarshal([]byte(v), &s.PublicURL)
+			case "mediaPolicy":
+				_ = json.Unmarshal([]byte(v), &s.MediaPolicy)
 			}
 		}
+	}
+	if s.MediaPolicy != "all" && s.MediaPolicy != "vip" {
+		s.MediaPolicy = cfg.MediaPolicy
 	}
 	settingsCache = &s
 	settingsAt = time.Now()
@@ -119,6 +126,7 @@ func saveSettings(s PlatformSettings) {
 	putSetting("defaultMaxRooms", s.DefaultMaxRooms)
 	putSetting("maxMessageLength", s.MaxMessageLength)
 	putSetting("publicUrl", s.PublicURL)
+	putSetting("mediaPolicy", s.MediaPolicy)
 }
 
 func invalidateSettings() {

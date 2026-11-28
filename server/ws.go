@@ -11,18 +11,23 @@ import (
 )
 
 /*
-Realtime hub. The protocol is deliberately "push a hint, pull the data":
-the server tells clients WHAT changed (room X has new messages, chat list
-changed, someone is typing) and clients fetch the delta over the normal JSON
-API with their `after`/`v` cursor. That keeps all access control in one place
-(the HTTP handlers), makes reconnects trivially correct and costs almost no
-CPU when nobody is chatting — no polling loops at all.
+Realtime hub — "push the data when it's cheap, hint otherwise".
+
+A new message is serialised ONCE and pushed to every subscriber together
+with `prev` (the room's previous newest id) and the room state version, so
+each client appends it locally without a round-trip; a client whose cursor
+doesn't match `prev`/`sv` (missed hint, reconnect, deletion) falls back to
+pulling the delta from the JSON API, which stays the single source of truth
+for access control. Chat lists are patched the same way. Before v3.1 every
+message made every member re-fetch both the room and the whole chat list.
 
 Client -> server:  {"t":"sub","room":"<id>"} | {"t":"sub","token":"<invite>"} | {"t":"unsub"}
-                   {"t":"typing","on":true}  | {"t":"ping"}
-Server -> client:  {"t":"msg","room":id}  {"t":"typing","room":id,"member":mid,"name":n,"on":b}
-                   {"t":"read","room":id,"member":mid}  {"t":"presence","user":uid,"online":b}
-                   {"t":"chats"}  {"t":"kicked","room":id}  {"t":"pong"}
+                   {"t":"typing","on":true}  | {"t":"read"} | {"t":"ping"}
+Server -> client:  {"t":"msg","room":id[,"sv":n,"prev":id,"m":{…}]}
+                   {"t":"typing","room":id,"member":mid,"name":n,"on":b}
+                   {"t":"read","room":id,"member":mid,"at":iso}  {"t":"online","room":id,"n":k}
+                   {"t":"presence","user":uid,"online":b}
+                   {"t":"chats"[,"room":id,"m":{…}|"read":true]}  {"t":"kicked","room":id}  {"t":"pong"}
 */
 
 type wsConn struct {
@@ -33,6 +38,8 @@ type wsConn struct {
 	room     string
 	memberID string
 	name     string
+	roomType string
+	canRead  bool // account members mark messages read; invite-link guests don't
 	typingAt time.Time
 	closed   bool
 }
@@ -129,6 +136,36 @@ func (h *Hub) toAll(v any) {
 	}
 }
 
+// pushMessage delivers a freshly posted message to everyone in the room and
+// a chat-list patch to every account that can see it. Encoded once.
+func (h *Hub) pushMessage(roomID string, sv int, prev int64, m ChatMessage, authorUserID string, preview *LastMessage) {
+	h.toRoom(roomID, map[string]any{"t": "msg", "room": roomID, "sv": sv, "prev": prev, "m": m}, nil)
+	preview.Author = m.AuthorName
+	patch := map[string]any{"t": "chats", "room": roomID, "m": map[string]any{
+		"id": m.ID, "at": m.CreatedAt, "uid": authorUserID, "system": m.AuthorRole == "system", "last": preview,
+	}}
+	go func() {
+		if aud := roomAudience(roomID); len(aud) > 0 {
+			h.toUsers(aud, patch)
+		}
+	}()
+}
+
+// roomOnline: members active in the last 45 s (HTTP pollers) or connected now.
+func roomOnline(roomID string) int {
+	var n int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM room_members WHERE room_id=? AND status='active' AND nickname IS NOT NULL AND last_seen_at > ?`,
+		roomID, nowMs()-45_000).Scan(&n)
+	if live := hub.roomOnlineCount(roomID); live > n {
+		n = live
+	}
+	return n
+}
+
+func (h *Hub) onlineChanged(roomID string, except *wsConn) {
+	h.toRoom(roomID, map[string]any{"t": "online", "room": roomID, "n": roomOnline(roomID)}, except)
+}
+
 // roomChanged: new/deleted messages or room state changed.
 func (h *Hub) roomChanged(roomID string) {
 	h.toRoom(roomID, map[string]any{"t": "msg", "room": roomID}, nil)
@@ -143,8 +180,8 @@ func (h *Hub) chatsChanged(userIDs ...string) {
 	h.toUsers(userIDs, map[string]any{"t": "chats"})
 }
 
-func (h *Hub) roomRead(roomID, memberID string) {
-	h.toRoom(roomID, map[string]any{"t": "read", "room": roomID, "member": memberID}, nil)
+func (h *Hub) roomRead(roomID, memberID string, at int64) {
+	h.toRoom(roomID, map[string]any{"t": "read", "room": roomID, "member": memberID, "at": isoMs(at)}, nil)
 }
 
 func (h *Hub) stopTyping(roomID, memberID string) {
@@ -208,7 +245,7 @@ func (h *Hub) unregister(c *wsConn) {
 	close(c.send)
 	if room != "" && member != "" {
 		h.stopTyping(room, member)
-		h.toRoom(room, map[string]any{"t": "online", "room": room}, nil)
+		h.onlineChanged(room, nil)
 	}
 	if last {
 		uid := c.userID
@@ -242,12 +279,14 @@ func (h *Hub) announcePresence(userID string, online bool) {
 	h.toUsers(peers, map[string]any{"t": "presence", "user": userID, "online": online})
 }
 
-func (h *Hub) subscribe(c *wsConn, roomID, memberID, name string) {
+func (h *Hub) subscribe(c *wsConn, si subInfo) {
+	roomID := si.RoomID
 	h.mu.Lock()
-	if c.room != "" {
-		delete(h.rooms[c.room], c)
+	old := c.room
+	if old != "" {
+		delete(h.rooms[old], c)
 	}
-	c.room, c.memberID, c.name = roomID, memberID, name
+	c.room, c.memberID, c.name, c.roomType, c.canRead = roomID, si.MemberID, si.Name, si.RoomType, si.CanRead
 	if roomID != "" {
 		set := h.rooms[roomID]
 		if set == nil {
@@ -257,8 +296,11 @@ func (h *Hub) subscribe(c *wsConn, roomID, memberID, name string) {
 		set[c] = true
 	}
 	h.mu.Unlock()
+	if old != "" && old != roomID {
+		h.onlineChanged(old, nil)
+	}
 	if roomID != "" {
-		h.toRoom(roomID, map[string]any{"t": "online", "room": roomID}, c)
+		h.onlineChanged(roomID, nil)
 	}
 }
 
@@ -374,52 +416,64 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 		case "ping":
 			c.push([]byte(`{"t":"pong"}`))
 		case "unsub":
-			hub.subscribe(c, "", "", "")
+			hub.subscribe(c, subInfo{})
+		case "read":
+			// the client applied pushed messages while visible → mark read
+			if c.room != "" && c.canRead && c.memberID != "" {
+				if ok, _ := rateLimit("wsread:"+c.memberID, 30, 10*time.Second); ok {
+					markRead(&Room{ID: c.room, Type: c.roomType}, Viewer{MemberID: c.memberID, UserID: c.userID})
+				}
+			}
 		case "typing":
 			if ok, _ := rateLimit("typing:"+c.memberID, 30, 10*time.Second); ok {
 				hub.setTyping(c, m.On)
 			}
 		case "sub":
-			roomID, memberID, name := authorizeSub(r, u, device, m.Room, m.Token)
-			hub.subscribe(c, roomID, memberID, name)
-			if roomID != "" {
-				c.push(encode(map[string]any{"t": "subbed", "room": roomID, "member": memberID}))
-				touchMember(memberID)
+			si := authorizeSub(r, u, device, m.Room, m.Token)
+			hub.subscribe(c, si)
+			if si.RoomID != "" {
+				c.push(encode(map[string]any{"t": "subbed", "room": si.RoomID, "member": si.MemberID}))
+				touchMember(si.MemberID)
 			}
 		}
 	}
 }
 
+type subInfo struct {
+	RoomID, MemberID, Name, RoomType string
+	CanRead                          bool
+}
+
 // authorizeSub resolves which room/member the socket may listen to, using the
 // exact same rules as the HTTP chat endpoints.
-func authorizeSub(r *http.Request, u *User, device, roomID, token string) (string, string, string) {
+func authorizeSub(r *http.Request, u *User, device, roomID, token string) subInfo {
 	if token != "" {
 		room := getRoomByToken(token)
 		if room == nil || room.IsDisabled {
-			return "", "", ""
+			return subInfo{}
 		}
 		acc := resolveGuestAccess(room, device)
 		if acc.State != "chat" {
-			return "", "", ""
+			return subInfo{}
 		}
-		return room.ID, acc.Member.ID, acc.Member.Nickname.String
+		return subInfo{RoomID: room.ID, MemberID: acc.Member.ID, Name: acc.Member.Nickname.String, RoomType: room.Type}
 	}
 	if u == nil || roomID == "" {
-		return "", "", ""
+		return subInfo{}
 	}
 	room := getAccessibleRoom(u.ID, roomID, device)
 	if room == nil || room.IsDisabled {
-		return "", "", ""
+		return subInfo{}
 	}
 	m := getEffectiveMember(room, u, device)
 	if m == nil {
-		return "", "", ""
+		return subInfo{}
 	}
 	name := m.Nickname.String
 	if name == "" {
 		name = u.DisplayName
 	}
-	return room.ID, m.ID, name
+	return subInfo{RoomID: room.ID, MemberID: m.ID, Name: name, RoomType: room.Type, CanRead: true}
 }
 
 var _ = log.Println

@@ -12,13 +12,14 @@ export type MeUser = {
   avatarVersion: number;
   createdAt: string;
   persistent: boolean;
+  vip?: boolean;
 };
 
 export type Me = {
   lang: Lang;
   version: string;
   settings: { registrationOpen: boolean; maintenanceMode: boolean; announcement: string; maxMessageLength: number };
-  features: { e2ee: boolean; tutorial: boolean; fileMaxMB?: number };
+  features: { e2ee: boolean; tutorial: boolean; fileMaxMB?: number; voiceMaxMB?: number; mediaPolicy?: "all" | "vip"; canSendMedia?: boolean };
   user: MeUser | null;
   roomLimit?: number;
   onboarding?: OnboardingState | null;

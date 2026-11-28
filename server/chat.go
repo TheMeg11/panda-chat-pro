@@ -184,11 +184,8 @@ func buildSnapshot(room *Room, v Viewer, afterID int64, clientVersion *int, ov *
 		t := room.DefaultTTL.Int64
 		info.DefaultTTL = &t
 	}
-	_ = db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(CASE WHEN last_seen_at > ? THEN 1 ELSE 0 END),0) FROM room_members WHERE room_id=? AND status='active' AND nickname IS NOT NULL`,
-		now-45_000, room.ID).Scan(&info.MemberCount, &info.OnlineCount)
-	if live := hub.roomOnlineCount(room.ID); live > info.OnlineCount {
-		info.OnlineCount = live
-	}
+	_ = db.QueryRow(`SELECT COUNT(*) FROM room_members WHERE room_id=? AND status='active' AND nickname IS NOT NULL`, room.ID).Scan(&info.MemberCount)
+	info.OnlineCount = roomOnline(room.ID)
 	if room.Type == "dm" {
 		var lastSeen int64
 		var lastRead sql.NullInt64
@@ -337,42 +334,107 @@ func postMessage(room *Room, v Viewer, body string, replyTo int64, fileID string
 		return 0, errBlocked
 	}
 	var reply any
+	var replyRef *ReplyRef
 	if replyTo > 0 {
 		var id int64
-		if db.QueryRow(`SELECT id FROM messages WHERE id=? AND room_id=?`, replyTo, room.ID).Scan(&id) == nil {
+		var an, rb string
+		var fn sql.NullString
+		var del sql.NullInt64
+		if db.QueryRow(`SELECT id, author_name, body, file_name, deleted_at FROM messages WHERE id=? AND room_id=?`, replyTo, room.ID).Scan(&id, &an, &rb, &fn, &del) == nil {
 			reply = id
+			replyRef = &ReplyRef{ID: id, AuthorName: an, Deleted: del.Valid}
+			if !del.Valid {
+				replyRef.Body = rb
+				if rb == "" && fn.Valid {
+					replyRef.Body = "📎 " + fn.String
+				}
+			}
 		}
 	}
+	m := msgRow{MemberID: sql.NullString{String: v.MemberID, Valid: true}, AuthorName: trunc(v.AuthorName, 64), AuthorRole: v.Role, Source: "web",
+		Body: body, Encrypted: o.Encrypted}
 	var fid, fname, fmime, fsize any
 	if fileID != "" {
-		var n, m string
-		var s, exp int64
-		if db.QueryRow(`SELECT name, mime, size, expires_at FROM files WHERE id=? AND room_id=?`, fileID, room.ID).Scan(&n, &m, &s, &exp) == nil && exp > nowMs() {
-			fid, fname, fmime, fsize = fileID, n, m, s
+		var n, mm string
+		var sz, exp int64
+		if db.QueryRow(`SELECT name, mime, size, expires_at FROM files WHERE id=? AND room_id=?`, fileID, room.ID).Scan(&n, &mm, &sz, &exp) == nil && exp > nowMs() {
+			fid, fname, fmime, fsize = fileID, n, mm, sz
+			m.FileID, m.FileName = sql.NullString{String: fileID, Valid: true}, sql.NullString{String: n, Valid: true}
+			m.FileMime, m.FileSize = sql.NullString{String: mm, Valid: true}, sql.NullInt64{Int64: sz, Valid: true}
 		}
 	}
 	now := nowMs()
+	m.CreatedAt = now
 	var expires, gif, cid any
 	if o.TTL > 0 {
 		expires = now + o.TTL*1000
+		m.ExpiresAt = sql.NullInt64{Int64: now + o.TTL*1000, Valid: true}
 	}
 	if o.GifID != "" {
 		gif = trunc(o.GifID, 64)
+		m.GifID = sql.NullString{String: trunc(o.GifID, 64), Valid: true}
 	}
 	if o.ClientID != "" {
 		cid = o.ClientID
+		m.ClientID = sql.NullString{String: o.ClientID, Valid: true}
 	}
-	res, err := db.Exec(`INSERT INTO messages(room_id, member_id, author_name, author_role, source, body, gif_id, file_id, file_name, file_mime, file_size, reply_to_id, client_id, expires_at, encrypted, created_at)
-		VALUES(?,?,?,?,'web',?,?,?,?,?,?,?,?,?,?,?)`,
-		room.ID, v.MemberID, trunc(v.AuthorName, 64), v.Role, body, gif, fid, fname, fmime, fsize, reply, cid, expires, boolInt(o.Encrypted), now)
+	if reply != nil {
+		m.ReplyToID = sql.NullInt64{Int64: replyTo, Valid: true}
+	}
+	// One write transaction (one WAL commit instead of three). `prev` — the
+	// newest message id before this one — lets every client verify it has
+	// no gap and apply the pushed message without re-fetching anything.
+	var prev int64
+	var sv int
+	err := txAfter(func(t *sql.Tx) error {
+		_ = t.QueryRow(`SELECT COALESCE(MAX(id),0) FROM messages WHERE room_id=?`, room.ID).Scan(&prev)
+		res, err := t.Exec(`INSERT INTO messages(room_id, member_id, author_name, author_role, source, body, gif_id, file_id, file_name, file_mime, file_size, reply_to_id, client_id, expires_at, encrypted, created_at)
+			VALUES(?,?,?,?,'web',?,?,?,?,?,?,?,?,?,?,?)`,
+			room.ID, v.MemberID, trunc(v.AuthorName, 64), v.Role, body, gif, fid, fname, fmime, fsize, reply, cid, expires, boolInt(o.Encrypted), now)
+		if err != nil {
+			return err
+		}
+		m.ID, _ = res.LastInsertId()
+		if _, err := t.Exec(`UPDATE rooms SET last_activity_at=? WHERE id=?`, now, room.ID); err != nil {
+			return err
+		}
+		// The author has obviously read everything up to their own message.
+		if _, err := t.Exec(`UPDATE room_members SET last_read_at=? WHERE id=?`, now, v.MemberID); err != nil {
+			return err
+		}
+		return t.QueryRow(`SELECT state_version FROM rooms WHERE id=?`, room.ID).Scan(&sv)
+	}, func() {
+		// Still inside the write lock: pushes leave in commit order.
+		replies := map[int64]*ReplyRef{}
+		if replyRef != nil {
+			replies[replyRef.ID] = replyRef
+		}
+		out := serializeMsg(m, Viewer{}, replies)
+		if m.ClientID.Valid {
+			c := m.ClientID.String
+			out.ClientID = &c // lets the author's tab reconcile its echo in place
+		}
+		hub.pushMessage(room.ID, sv, prev, out, v.UserID, previewFor(m.Body, m.FileName, m.GifID, m.Encrypted))
+	})
 	if err != nil {
 		return 0, err
 	}
-	id, _ := res.LastInsertId()
-	_, _ = db.Exec(`UPDATE rooms SET last_activity_at=? WHERE id=?`, now, room.ID)
-	// The author has obviously read everything up to their own message.
-	_, _ = db.Exec(`UPDATE room_members SET last_read_at=? WHERE id=?`, now, v.MemberID)
-	return id, nil
+	return m.ID, nil
+}
+
+// previewFor is the one-line chat-list preview of a message.
+func previewFor(body string, fileName, gif sql.NullString, encrypted bool) *LastMessage {
+	lm := &LastMessage{Body: body}
+	if gif.Valid && body == "" {
+		lm.Body = "GIF"
+	}
+	if encrypted || strings.HasPrefix(body, "e2ee.v1.") {
+		lm.Body = "🔒 E2EE"
+	} else if fileName.Valid {
+		fn := fileName.String
+		lm.FileName = &fn
+	}
+	return lm
 }
 
 func softDeleteMessage(roomID string, id int64, onlyMember string) bool {
@@ -406,11 +468,24 @@ func parseVersion(s string) *int {
 	return &n
 }
 
+// markRead advances the member's read marker — but only when there is
+// something new to read. Broadcasting unconditionally used to make two open
+// tabs ping-pong "read" hints (and full re-fetches) forever.
 func markRead(room *Room, v Viewer) {
-	_, _ = db.Exec(`UPDATE room_members SET last_read_at=? WHERE id=?`, nowMs(), v.MemberID)
-	hub.roomRead(room.ID, v.MemberID)
+	now := nowMs()
+	res, err := db.Exec(`UPDATE room_members SET last_read_at=? WHERE id=? AND COALESCE(last_read_at,0) < (SELECT last_activity_at FROM rooms WHERE id=?)`,
+		now, v.MemberID, room.ID)
+	if err != nil {
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return
+	}
+	if room.Type == "dm" { // read receipts are shown in DMs only
+		hub.roomRead(room.ID, v.MemberID, now)
+	}
 	if v.UserID != "" {
-		hub.toUsers([]string{v.UserID}, map[string]any{"t": "chats"})
+		hub.toUsers([]string{v.UserID}, map[string]any{"t": "chats", "room": room.ID, "read": true})
 	}
 }
 
@@ -472,6 +547,10 @@ func chatPost(w http.ResponseWriter, r *http.Request, room *Room, v Viewer, ov *
 		return
 	}
 	if gifID != "" {
+		if !mediaAllowed(r) {
+			jsonErr(w, 403, "mediaVipOnly")
+			return
+		}
 		if v.Role == "guest" && !v.MarkRead || room.E2EEEnabled {
 			jsonErr(w, 403, "gifUnsupported")
 			return
@@ -540,7 +619,6 @@ func chatPost(w http.ResponseWriter, r *http.Request, room *Room, v Viewer, ov *
 		return
 	}
 	touchMember(v.MemberID)
-	hub.roomChanged(room.ID)
 	hub.stopTyping(room.ID, v.MemberID)
 	fresh := getRoomByID(room.ID)
 	if fresh == nil {
@@ -594,7 +672,11 @@ func filePost(w http.ResponseWriter, r *http.Request, room *Room, v Viewer) {
 		jsonErr(w, 429, "rateLimited")
 		return
 	}
+	voiceOnly := !mediaAllowed(r)
 	limit := cfg.FileMaxBytes
+	if voiceOnly {
+		limit = cfg.VoiceMaxBytes
+	}
 	if !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
 		jsonErr(w, 400, "fileInvalid")
 		return
@@ -615,11 +697,14 @@ func filePost(w http.ResponseWriter, r *http.Request, room *Room, v Viewer) {
 		return
 	}
 	defer f.Close()
-	stored, code := storeFile(room.ID, v.MemberID, f, hdr.Filename, hdr.Header.Get("Content-Type"), hdr.Size)
+	encryptedVoice := room.E2EEEnabled && r.FormValue("kind") == "voice"
+	stored, code := storeFile(room.ID, v.MemberID, f, hdr.Filename, hdr.Header.Get("Content-Type"), hdr.Size, voiceOnly, encryptedVoice)
 	if code != "" {
 		st := 400
 		if code == "fileTooBig" {
 			st = 413
+		} else if code == "mediaVipOnly" {
+			st = 403
 		}
 		jsonErr(w, st, code)
 		return
@@ -643,4 +728,15 @@ func asNumber(v any) float64 {
 		}
 	}
 	return 0
+}
+
+// mediaAllowed: may this request send photos, videos, files and GIFs?
+// Under the "vip" policy only VIP accounts may; everyone can always send
+// text and voice notes.
+func mediaAllowed(r *http.Request) bool {
+	if getSettings().MediaPolicy != "vip" {
+		return true
+	}
+	u := currentUser(r)
+	return u != nil && u.IsVIP
 }

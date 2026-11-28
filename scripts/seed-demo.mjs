@@ -2,6 +2,16 @@
 // with a guest, a photo, a real playable voice note, a document and an avatar.
 // Usage: PC_BASE=http://127.0.0.1:8090 node scripts/seed-demo.mjs [avatar.png] [photo.webp]
 import { readFileSync, existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+/** Sign-up proof-of-work (see server/signup_guard.go): SHA-256(salt:nonce) with `bits` leading zero bits. */
+const powNonce = (cap) => {
+  if (!cap.pow || !cap.pow.bits) return "0";
+  const lz = (b) => { let z = 0; for (const x of b) { if (x === 0) { z += 8; continue; } return z + Math.clz32(x) - 24; } return z; };
+  for (let n = 0; ; n++) if (lz(createHash("sha256").update(`${cap.pow.salt}:${n}`).digest()) >= cap.pow.bits) return String(n);
+};
+/** Honour the server's minimum form time (REGISTER_MIN_SECONDS). */
+const capWait = (cap) => new Promise((r) => setTimeout(r, (cap.minSeconds ?? 0) * 1000 + (cap.minSeconds ? 150 : 0)));
+
 
 const B = process.env.PC_BASE ?? "http://127.0.0.1:8090";
 const [avatarPath, photoPath = "web/public/panda-hero.webp"] = process.argv.slice(2);
@@ -28,7 +38,8 @@ const solve = (q) => String((q.replace(/[۰-۹]/g, (c) => "۰۱۲۳۴۵۶۷۸۹"
 async function account(username, displayName, password) {
   const c = new C();
   const cap = await c.req("GET", "/api/captcha");
-  let r = await c.act("register", { username, displayName, password, confirm: password, captchaToken: cap.token, captchaAnswer: solve(cap.question), remember: "on" });
+  await capWait(cap);
+  let r = await c.act("register", { username, displayName, password, confirm: password, captchaToken: cap.token, captchaAnswer: solve(cap.question), powNonce: powNonce(cap), remember: "on" });
   if (!r.ok) r = await c.act("login", { username, password, remember: "on" }); // re-running the seed
   if (!r.ok) throw new Error(`${username}: ${JSON.stringify(r)}`);
   return c;

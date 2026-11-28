@@ -185,7 +185,7 @@ function RoomManagerModal({ open, onClose, room, members, owner }: Props & { ope
   useEffect(() => {
     if (!open || tab !== "members") return;
     router.refresh();
-    const id = setInterval(() => router.refresh(), 20_000);
+    const id = setInterval(() => router.refresh(), 60_000);
     return () => clearInterval(id);
   }, [open, tab, router]);
 
