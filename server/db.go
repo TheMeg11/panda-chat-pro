@@ -7,9 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/mattn/go-sqlite3"
 )
 
 var db *sql.DB
@@ -247,8 +248,19 @@ func boolInt(b bool) int {
 	return 0
 }
 
+// writeMu serialises explicit write transactions inside the process.
+// SQLite allows a single writer anyway; queueing here (Go's mutex hands off
+// fairly under contention) means waiting writers don't each pin a pooled
+// connection while polling SQLite's unfair busy handler — which used to starve
+// both other writers ("database is locked" after busy_timeout) and plain reads
+// (pool exhausted) under a burst of sign-ups.
+// Never do slow work (scrypt, network, file IO) inside fn.
+var writeMu sync.Mutex
+
 // tx runs fn inside an IMMEDIATE transaction.
 func tx(fn func(*sql.Tx) error) error {
+	writeMu.Lock()
+	defer writeMu.Unlock()
 	t, err := db.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
@@ -264,4 +276,14 @@ func countQ(q string, args ...any) int {
 	var n int
 	_ = db.QueryRow(q, args...).Scan(&n)
 	return n
+}
+
+// isUniqueViolation reports whether err is a SQLite UNIQUE / PRIMARY KEY
+// constraint failure (as opposed to e.g. "database is locked").
+func isUniqueViolation(err error) bool {
+	var se sqlite3.Error
+	if errors.As(err, &se) {
+		return se.ExtendedCode == sqlite3.ErrConstraintUnique || se.ExtendedCode == sqlite3.ErrConstraintPrimaryKey
+	}
+	return false
 }

@@ -174,15 +174,22 @@ func init() {
 		id := newUUID()
 		now := nowMs()
 		codes := generateRecoveryCodes(10)
+		// Hash BEFORE opening the write transaction: scrypt takes ~50–100 ms and
+		// must never run while holding SQLite's single write lock.
+		pwHash := hashPassword(password)
 		err := tx(func(t *sql.Tx) error {
 			if _, err := t.Exec(`INSERT INTO users(id, username, display_name, password_hash, created_at, last_login_at) VALUES(?,?,?,?,?,?)`,
-				id, username, display, hashPassword(password), now, now); err != nil {
+				id, username, display, pwHash, now, now); err != nil {
 				return err
 			}
 			return storeRecoveryCodes(t, id, codes)
 		})
 		if err != nil {
-			return fail("usernameTaken")
+			if isUniqueViolation(err) {
+				return fail("usernameTaken")
+			}
+			log.Printf("[panda-chat] register %q failed: %v", username, err)
+			return fail("unknown")
 		}
 		createUserSession(c.w, c.r, id, c.val("remember") == "on")
 		// Codes travel in the response body (never in a URL / browser history).
