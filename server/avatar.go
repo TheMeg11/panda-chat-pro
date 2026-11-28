@@ -20,9 +20,13 @@ const (
 	avatarSide     = 256
 	avatarKeepMax  = 64 << 10 // client output within budget is stored as-is
 	avatarMaxPixel = 40_000_000
+	// avatarMinSide: there is deliberately no 512 px floor — the browser
+	// downsizes every pick to 256 px, so the only floor is "not a dot".
+	avatarMinSide = 32
 )
 
 var errAvatarDecode = errors.New("avatar decode")
+var errAvatarTooSmall = errors.New("avatar too small")
 
 func normalizeAvatar(data []byte) ([]byte, error) {
 	cfgImg, _, err := image.DecodeConfig(bytes.NewReader(data))
@@ -31,6 +35,9 @@ func normalizeAvatar(data []byte) ([]byte, error) {
 	}
 	if cfgImg.Width <= 0 || cfgImg.Height <= 0 || cfgImg.Width*cfgImg.Height > avatarMaxPixel {
 		return nil, errAvatarDecode
+	}
+	if cfgImg.Width < avatarMinSide || cfgImg.Height < avatarMinSide {
+		return nil, errAvatarTooSmall
 	}
 	if cfgImg.Width == cfgImg.Height && cfgImg.Width <= avatarSide && len(data) <= avatarKeepMax {
 		return data, nil

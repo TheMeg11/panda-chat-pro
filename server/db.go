@@ -311,7 +311,8 @@ func migrate(d *sql.DB) error {
 		}
 	}
 	_, err := d.Exec(`CREATE INDEX IF NOT EXISTS users_created_idx ON users(created_at);
-		CREATE INDEX IF NOT EXISTS messages_room_created_idx ON messages(room_id, created_at);`)
+		CREATE INDEX IF NOT EXISTS messages_room_created_idx ON messages(room_id, created_at);
+		CREATE INDEX IF NOT EXISTS messages_client_idx ON messages(room_id, client_id) WHERE client_id IS NOT NULL;`)
 	return err
 }
 

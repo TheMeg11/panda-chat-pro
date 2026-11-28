@@ -34,12 +34,9 @@ func reqCache(r *http.Request) map[string]any {
 func withCache(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := context.WithValue(r.Context(), reqCacheKey, map[string]any{})
-		h := w.Header()
-		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("Referrer-Policy", "same-origin")
-		h.Set("Permissions-Policy", "camera=(), geolocation=(), microphone=(self)")
+		setSecurityHeaders(w, r)
 		if strings.HasPrefix(r.URL.Path, "/api/") {
-			h.Set("Cache-Control", "no-store")
+			w.Header().Set("Cache-Control", "no-store")
 		}
 		if ae := r.Header.Get("Accept-Encoding"); ae != "" {
 			w = &aeWriter{ResponseWriter: w, ae: ae}
@@ -188,10 +185,19 @@ func spaHandler() http.Handler {
 		}
 		html := bytes.Replace(index, []byte(`<html lang="en" dir="ltr">`), []byte(`<html lang="`+lang+`" dir="`+dir+`">`), 1)
 		html = bytes.Replace(html, []byte(`<!--BOOT-->`), []byte(`<script>window.__PC_BOOT=`+string(bj)+`</script>`), 1)
+		html = bytes.Replace(html, []byte(`<!--OG-->`), ogTags(r, lang), 1)
+		nonce := randomToken(18)
+		html = withNonce(html, nonce)
 		h := w.Header()
 		h.Set("Content-Type", "text/html; charset=utf-8")
 		h.Set("Cache-Control", "no-store")
 		h.Set("X-Frame-Options", "SAMEORIGIN")
+		if cfg.CSPReportOnly {
+			h.Del("Content-Security-Policy")
+			h.Set("Content-Security-Policy-Report-Only", appCSP(r, nonce))
+		} else {
+			h.Set("Content-Security-Policy", appCSP(r, nonce))
+		}
 		if isAdmin || strings.HasPrefix(p, "/r/") || strings.HasPrefix(p, "/dashboard") {
 			h.Set("X-Robots-Tag", "noindex, nofollow")
 		}

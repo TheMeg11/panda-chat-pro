@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -273,6 +274,9 @@ func init() {
 			return fail("avatarInvalid")
 		}
 		data, err = normalizeAvatar(data)
+		if errors.Is(err, errAvatarTooSmall) {
+			return fail("avatarTooSmall")
+		}
 		if err != nil {
 			return fail("avatarInvalid")
 		}

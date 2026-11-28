@@ -400,29 +400,38 @@ export function ChatView({
     [onPeerSeen],
   );
 
-  /* Fetch E2EE key material for this conversation (DM only, session-scoped). */
+  /* Fetch E2EE key material for this conversation (DM only, session-scoped).
+     QA report F3: the keys change UNDER an open chat — publishing my key,
+     the peer publishing theirs, enabling E2EE — so the snapshot is re-read on
+     every page refresh signal (each of those actions emits one) and whenever
+     the room's E2EE flag flips. unlockE2ee() additionally re-reads it right
+     before unwrapping, so a stale copy can never masquerade as a wrong password. */
+  type E2eeKeys = { me: E2eeIdentity | null; peer: { publicKeyJwk: string } | null };
+  const fetchE2eeKeys = useCallback(async (): Promise<E2eeKeys | null> => {
+    try {
+      const res = await fetch(`/api/rooms/${roomId}/e2ee`, { cache: "no-store" });
+      if (!res.ok) return null;
+      const data = (await res.json()) as { e2eeEnabled: boolean } & E2eeKeys;
+      return { me: data.me, peer: data.peer };
+    } catch {
+      return null; // offline
+    }
+  }, [roomId]);
   useEffect(() => {
     if (!initial.room.direct) return;
     let cancelled = false;
-    void (async () => {
-      try {
-        const res = await fetch(`/api/rooms/${roomId}/e2ee`, { cache: "no-store" });
-        if (!res.ok) return;
-        const data = (await res.json()) as {
-          e2eeEnabled: boolean;
-          me: E2eeIdentity | null;
-          peer: { publicKeyJwk: string } | null;
-        };
-        if (cancelled) return;
-        setE2eeIdentity({ me: data.me, peer: data.peer });
-      } catch {
-        /* offline */
-      }
-    })();
+    const load = () => {
+      void fetchE2eeKeys().then((keys) => {
+        if (!cancelled && keys) setE2eeIdentity(keys);
+      });
+    };
+    load();
+    window.addEventListener("pc:refresh", load);
     return () => {
       cancelled = true;
+      window.removeEventListener("pc:refresh", load);
     };
-  }, [roomId, initial.room.direct]);
+  }, [fetchE2eeKeys, initial.room.direct, room.e2eeEnabled]);
 
   /* Decrypt incoming E2EE envelopes with the unlocked private key. */
   useEffect(() => {
@@ -449,17 +458,33 @@ export function ChatView({
   }, [messages, room.e2eeEnabled, e2eeUnlocked, roomId, plainBodies]);
 
   /** Unlocks the E2EE private key with the account password (browser-side only). */
+  const [e2eeBusy, setE2eeBusy] = useState(false);
   const unlockE2ee = async () => {
-    if (!e2eeIdentity?.me || !e2eeIdentity.peer) return;
+    if (e2eeBusy) return;
     setE2eeError(null);
+    setE2eeBusy(true);
     try {
-      const peerJwk = JSON.parse(e2eeIdentity.peer.publicKeyJwk) as JsonWebKey;
-      const privateKey = await unwrapPrivateKey(e2eeIdentity.me, e2eePassword);
-      cacheUnlocked(roomId, privateKey, peerJwk);
+      // Always unwrap the CURRENT key material (see the fetch effect above).
+      const keys = (await fetchE2eeKeys()) ?? e2eeIdentity;
+      if (keys) setE2eeIdentity(keys);
+      if (!keys?.me) return setE2eeError("e2eeKeyMissing");
+      if (!keys.peer) return setE2eeError("e2eePeerNotReady");
+      let peerJwk: JsonWebKey;
+      try {
+        peerJwk = JSON.parse(keys.peer.publicKeyJwk) as JsonWebKey;
+      } catch {
+        return setE2eeError("e2eeInvalidKey");
+      }
+      try {
+        const privateKey = await unwrapPrivateKey(keys.me, e2eePassword);
+        cacheUnlocked(roomId, privateKey, peerJwk);
+      } catch {
+        return setE2eeError("e2eeUnlockFailed");
+      }
       setE2eeUnlocked(true);
       setE2eePassword("");
-    } catch {
-      setE2eeError("e2eeUnlockFailed");
+    } finally {
+      setE2eeBusy(false);
     }
   };
 
@@ -833,7 +858,7 @@ export function ChatView({
       const unlocked = room.e2eeEnabled ? getUnlocked(roomId) : null;
       if (room.e2eeEnabled && !unlocked) {
         withdrawEcho();
-        setE2eeError("e2eeUnlockFailed");
+        setE2eeError("e2eeLocked");
         return;
       }
 
@@ -1766,8 +1791,8 @@ export function ChatView({
                 dir="ltr"
                 autoComplete="current-password"
               />
-              <button type="button" className="btn btn-primary btn-sm h-9" onClick={() => void unlockE2ee()}>
-                <Unlock className="size-3.5" />
+              <button type="button" className="btn btn-primary btn-sm h-9" onClick={() => void unlockE2ee()} disabled={e2eeBusy || !e2eePassword}>
+                {e2eeBusy ? <span className="spinner" aria-hidden="true" /> : <Unlock className="size-3.5" />}
                 {t.e2ee.unlock}
               </button>
               {e2eeError ? <span className="w-full text-[11px] font-semibold text-rose-ink">{errorText(t, e2eeError)}</span> : null}
@@ -2221,6 +2246,15 @@ function FileBubble({ m, expired, onExpired, onZoom }: { m: ChatMessage; expired
   const { t } = useI18n();
   const file = m.file!;
   const url = `/api/files/${file.id}`;
+  // QA report F11: a media element's onError fires for an expired/missing
+  // file AND for bytes the browser can't decode. Ask the server which one it
+  // is (HEAD: 404/410 = gone) instead of always claiming "expired".
+  const [unplayable, setUnplayable] = useState(false);
+  const onMediaError = () => {
+    void fetch(url, { method: "HEAD", cache: "no-store" })
+      .then((res) => (res.status === 404 || res.status === 410 ? onExpired() : setUnplayable(true)))
+      .catch(() => setUnplayable(true));
+  };
 
   if (expired) {
     return (
@@ -2243,6 +2277,32 @@ function FileBubble({ m, expired, onExpired, onZoom }: { m: ChatMessage; expired
     );
   }
 
+  if (unplayable) {
+    return (
+      <a
+        href={url}
+        target="_blank"
+        rel="noopener noreferrer nofollow"
+        onClick={(e) => e.stopPropagation()}
+        title={t.chat.fileUnplayableTitle}
+        className="mb-1 flex max-w-[min(320px,80vw)] items-center gap-2.5 rounded-xl border border-line bg-surface-2 px-3 py-2.5 transition hover:border-accent/50"
+      >
+        <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-surface-3 text-amber-ink">
+          <FileWarning className="size-4" />
+        </span>
+        <span className="min-w-0 flex-1 leading-snug">
+          <span className="block truncate text-xs font-bold text-ink" dir="auto">
+            {file.name}
+          </span>
+          <span className="text-[11px] text-muted">
+            {formatSize(file.size)} · {t.chat.fileUnplayable}
+          </span>
+        </span>
+        <Download className="size-4 shrink-0 text-muted" />
+      </a>
+    );
+  }
+
   if (file.mime.startsWith("image/")) {
     return (
       /* v2.5.0 (B-09): in-app lightbox — click zooms the image inside the app
@@ -2254,7 +2314,7 @@ function FileBubble({ m, expired, onExpired, onZoom }: { m: ChatMessage; expired
           src={url}
           alt={file.name}
           loading="lazy"
-          onError={onExpired}
+          onError={onMediaError}
           className="max-h-72 w-auto max-w-full cursor-zoom-in rounded-xl border border-line object-contain"
         />
       </button>
@@ -2273,7 +2333,7 @@ function FileBubble({ m, expired, onExpired, onZoom }: { m: ChatMessage; expired
         src={url}
         controls
         preload="metadata"
-        onError={onExpired}
+        onError={onMediaError}
         className="mb-1 max-h-72 w-auto max-w-full rounded-xl border border-line"
       />
     );
@@ -2283,7 +2343,7 @@ function FileBubble({ m, expired, onExpired, onZoom }: { m: ChatMessage; expired
     // v2.3.0 — voice messages render as a Telegram-style chip; other audio
     // keeps the native player.
     if (/^voice-/.test(file.name)) return <VoicePlayer src={url} seed={m.id} mine={m.mine} />;
-    return <audio src={url} controls preload="metadata" onError={onExpired} className="mb-1 w-64 max-w-full" />;
+    return <audio src={url} controls preload="metadata" onError={onMediaError} className="mb-1 w-64 max-w-full" />;
   }
 
   return (

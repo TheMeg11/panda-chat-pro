@@ -7,11 +7,20 @@ import { ServiceWorkerRegister } from "@/components/pwa";
 import { ThemeSync } from "@/components/theme-sync";
 import { ErrorBoundary, NotFoundPage, NotFoundPane, Redirect, Spinner } from "@/pages/common";
 import { ForgotPage, LandingPage, LoginPage, RegisterPage } from "@/pages/public";
-import { AboutSitePage, DashboardHome, DashboardLayout, RoomPage } from "@/pages/dashboard";
-import { ProfilePage, SettingsPage } from "@/pages/account";
-import { GuestPage } from "@/pages/guest";
 
 const AdminApp = lazy(() => import("@/pages/admin"));
+// QA report F14 — the signed-in app (chat, settings) and the guest room are
+// split out of the entry chunk, so the landing and auth pages ship only what
+// they render. Each chunk is fetched once on first navigation.
+const dashboardChunk = () => import("@/pages/dashboard");
+const accountChunk = () => import("@/pages/account");
+const DashboardLayout = lazy(() => dashboardChunk().then((m) => ({ default: m.DashboardLayout })));
+const DashboardHome = lazy(() => dashboardChunk().then((m) => ({ default: m.DashboardHome })));
+const RoomPage = lazy(() => dashboardChunk().then((m) => ({ default: m.RoomPage })));
+const AboutSitePage = lazy(() => dashboardChunk().then((m) => ({ default: m.AboutSitePage })));
+const ProfilePage = lazy(() => accountChunk().then((m) => ({ default: m.ProfilePage })));
+const SettingsPage = lazy(() => accountChunk().then((m) => ({ default: m.SettingsPage })));
+const GuestPage = lazy(() => import("@/pages/guest").then((m) => ({ default: m.GuestPage })));
 
 /** First paint while /api/me loads (and the fallback for lazy chunks). */
 export function BootSplash() {
@@ -51,15 +60,23 @@ function Routes() {
   if (path === "/login") return <LoginPage />;
   if (path === "/register") return <RegisterPage />;
   if (path === "/forgot-password" || path === "/forgot") return <ForgotPage />;
-  if (seg[0] === "r" && seg.length === 2) return <GuestPage key={seg[1]} token={decodeURIComponent(seg[1])} />;
+  if (seg[0] === "r" && seg.length === 2) {
+    return (
+      <Suspense fallback={<BootSplash />}>
+        <GuestPage key={seg[1]} token={decodeURIComponent(seg[1])} />
+      </Suspense>
+    );
+  }
   if (seg[0] === "dashboard") {
     if (!me.user) return <Redirect to="/login" />;
     return (
-      <DashboardLayout>
-        <ErrorBoundary resetKey={path}>
-          <Suspense fallback={<Spinner />}>{dashboardChild(seg.slice(1))}</Suspense>
-        </ErrorBoundary>
-      </DashboardLayout>
+      <Suspense fallback={<BootSplash />}>
+        <DashboardLayout>
+          <ErrorBoundary resetKey={path}>
+            <Suspense fallback={<Spinner />}>{dashboardChild(seg.slice(1))}</Suspense>
+          </ErrorBoundary>
+        </DashboardLayout>
+      </Suspense>
     );
   }
   return <NotFoundPage />;

@@ -1,0 +1,7 @@
+# Panda Chat — only the public landing and sign-in pages are meant for search.
+User-agent: *
+Disallow: /dashboard
+Disallow: /r/
+Disallow: /api/
+Disallow: /ws
+Allow: /

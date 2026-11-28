@@ -93,14 +93,33 @@ file by the maintenance loop.
 
 ## Security headers
 
-`X-Content-Type-Options`, `Referrer-Policy: same-origin`,
-`Permissions-Policy` (camera/mic/geo/payment/usb/interest-cohort denied),
-`X-Frame-Options: DENY`, `X-Robots-Tag: noindex, nofollow`, HSTS, COOP/CORP
-`same-origin`, and a strict CSP (`default-src 'self'`, `frame-ancestors
-'none'`, `object-src 'none'`, `form-action 'self'`).
+Set in `server/headers.go` (and covered by `scripts/smoke.py`):
 
-Set `CSP_REPORT_ONLY=1` to pilot a tightened policy in Report-Only mode before
-enforcing it (§4.9 procedure).
+- **Every response:** `X-Content-Type-Options: nosniff`, `Referrer-Policy:
+  same-origin`, `Permissions-Policy` (camera/geolocation denied, microphone
+  self-only for voice notes), `Cross-Origin-Opener-Policy: same-origin` and
+  `Cross-Origin-Resource-Policy: same-origin`. The exceptions to CORP are
+  `/icons/*` and the hero image, so link previews can still load them.
+- **HTTPS responses:** `Strict-Transport-Security: max-age=31536000;
+  includeSubDomains`. Tune it with `HSTS_MAX_AGE` (`0` disables it) and
+  `HSTS_INCLUDE_SUBDOMAINS`.
+- **The SPA document:** `X-Frame-Options: SAMEORIGIN` and this CSP:
+  `default-src 'self'; script-src 'self' 'nonce-…'; style-src 'self'
+  'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:;
+  font-src 'self' data:; connect-src 'self' wss://<host>; worker-src 'self'
+  blob:; object-src 'none'; frame-ancestors 'self'; base-uri 'self';
+  form-action 'self'`.
+  - Each request gets a fresh nonce, which is stamped on the two inline boot
+    scripts. Scripts never need `'unsafe-inline'`.
+  - The `blob:` worker source exists for the sign-up proof-of-work.
+  - Signed-in pages and invite pages also get `X-Robots-Tag: noindex`.
+- **API (`/api/*`, `/ws`):** `default-src 'none'; frame-ancestors 'none'`.
+  User files (`/api/files/*`) keep their own sandboxed policy.
+- **Service worker (`/sw.js`):** `default-src 'self'`.
+
+To pilot a policy change, set `CSP_REPORT_ONLY=1`. The document CSP is then
+sent as `Content-Security-Policy-Report-Only`, so violations are logged but
+not blocked. `/api/health` does not report the version.
 
 ## Screenshot / screen-recording leakage
 

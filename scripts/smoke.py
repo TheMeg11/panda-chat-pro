@@ -78,12 +78,30 @@ code,inv=g.req("GET","/api/r/"+token); check("guest chat after unlock", inv.get(
 r=a.act("startDm", username="@Bob"); check("startDm", r.get("ok"), r)
 dm=r["redirect"].rsplit("/",1)[1]
 code,m=a.req("POST","/api/rooms/%s/messages"%dm, json_body={"body":"hey bob","clientId":"d-0001"}); check("dm post", code==200, (code,m))
+# --- QA report 2026-11-28 regressions (F4 / F5 / F6) ---
+dup={"body":"dup test","clientId":"dup-cid-1"}
+c1,_=a.req("POST","/api/rooms/%s/messages"%rid, json_body=dup)
+c2,_=a.req("POST","/api/rooms/%s/messages"%rid, json_body=dup)
+code,sn=a.req("GET","/api/rooms/%s/messages?after=0"%rid)
+check("F4 same clientId stored once", c1==200 and c2==200 and sum(1 for x in sn.get("messages",[]) if x.get("clientId")=="dup-cid-1")==1, sn)
 code,ch=b.req("GET","/api/chats"); 
 check("bob sees dm unread w/ peerId", any(c["id"]==dm and c.get("hasUnread") and c.get("peerId") for c in ch.get("chats",[])), ch)
 code,pg=b.req("GET","/api/rooms/"+dm); check("bob dm page", pg.get("type")=="dm" and pg["peer"]["username"]=="alice", pg)
 r=b.act("blockPeer", roomId=dm, op="block"); check("block", r.get("ok"), r)
 code,m=a.req("POST","/api/rooms/%s/messages"%dm, json_body={"body":"blocked?"}); check("blocked post 403", code==403, (code,m))
 b.act("blockPeer", roomId=dm, op="unblock")
+code,sn=b.req("GET","/api/rooms/%s/messages?after=0"%dm)
+sysm=[x for x in sn.get("messages",[]) if x.get("authorRole")=="system"]
+check("dm has a system notice", bool(sysm), sn)
+if sysm:
+    sid=sysm[0]["id"]
+    code,x=b.req("DELETE","/api/rooms/%s/messages?id=%d"%(dm,sid)); check("F5 system notice not deletable", code==404, (code,x))
+    code,x=b.req("POST","/api/rooms/%s/messages"%dm, json_body={"body":"reply to system","replyToId":sid,"clientId":"r-sys-001"})
+    mine=[mm for mm in (x.get("messages",[]) if isinstance(x,dict) else []) if mm.get("clientId")=="r-sys-001"]
+    check("F6 reply to system notice dropped", code==200 and mine and not mine[0].get("replyTo"), (code,x))
+code,sn=b.req("GET","/api/rooms/%s/messages?after=0"%dm)
+amsg=[x for x in sn.get("messages",[]) if x.get("authorRole")!="system" and not x.get("mine")]
+check("dm peer message still deletable (shared DM ownership)", amsg and b.req("DELETE","/api/rooms/%s/messages?id=%d"%(dm,amsg[0]["id"]))[0]==200, sn)
 # vault
 r=a.act("setVaultPin", pin="1234", pin2="1234"); check("set pin", r.get("ok"), r)
 r=a.act("hideChat", roomId=dm); check("hide", r.get("ok"), r)
@@ -121,5 +139,35 @@ code,html=C().req("GET","/nope", raw=True); check("spa 404", code==404, code)
 code,html=C().req("GET","/"+os.environ.get("PC_ADMIN_PATH","control-panel-9x"), raw=True); check("admin boot", b'"admin"' in html, html[:200])
 # delete room
 r=a.act("room", roomId=rid, op="delete"); check("delete room", r.get("ok"), r)
-print("FAILS:", fails)
-sys.exit(1 if fails else 0)
+
+# --- QA report 2026-11-28: security headers, SEO (F1 F2 F8 F9 F12 F13) ---
+def fetch(path, hdrs=None):
+    r=urllib.request.Request(B+path, headers=hdrs or {})
+    try:
+        resp=urllib.request.urlopen(r); return resp.status, resp.headers, resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers, e.read()
+code,hh,body=fetch("/", {"X-Forwarded-Proto":"https"})
+csp=hh.get("Content-Security-Policy","")
+nm=re.search(r"'nonce-([A-Za-z0-9_-]+)'", csp)
+inline=re.findall(rb"<script([^>]*)>", body)
+check("F1 document CSP", code==200 and "default-src 'self'" in csp and "script-src 'self' 'nonce-" in csp and "unsafe" not in csp.split("script-src",1)[1].split(";",1)[0] and "frame-ancestors 'self'" in csp and "wss://" in csp, csp)
+check("F1 every <script> carries the nonce", nm and inline and all(('nonce="%s"'%nm.group(1)).encode() in a_ for a_ in inline), (csp, inline))
+check("F2 HSTS over https", hh.get("Strict-Transport-Security","").startswith("max-age=31536000"), dict(hh))
+code,hh2,_=fetch("/")
+check("F2 no HSTS over plain http", "Strict-Transport-Security" not in hh2, dict(hh2))
+code2,hh3,_=fetch("/")
+n2=re.search(r"'nonce-([A-Za-z0-9_-]+)'", hh3.get("Content-Security-Policy",""))
+check("F1 nonce is per request", nm and n2 and nm.group(1)!=n2.group(1))
+check("F12 COOP/CORP", hh.get("Cross-Origin-Opener-Policy")=="same-origin" and hh.get("Cross-Origin-Resource-Policy")=="same-origin", dict(hh))
+code,hh,hb=fetch("/api/health")
+check("F1 API CSP", "default-src 'none'" in hh.get("Content-Security-Policy",""), dict(hh))
+check("F13 health hides version", b'"ver"' not in hb, hb)
+code,hh,rb=fetch("/robots.txt")
+check("F8 robots.txt", code==200 and b"Disallow: /dashboard" in rb and b"Disallow: /api/" in rb, (code, rb[:200]))
+check("F9 Open Graph tags", re.search(rb'<meta property="og:image" content="https?://[^"]+/icons/icon-512.png"', body) and b'og:title' in body and b'twitter:card' in body, body[:600])
+code,hh,_=fetch("/icons/icon-512.png")
+check("link-preview icon is hotlinkable", code==200 and "Cross-Origin-Resource-Policy" not in hh, dict(hh))
+code,hh,_=fetch("/sw.js")
+check("service worker CSP", code==200 and "default-src 'self'" in hh.get("Content-Security-Policy",""), dict(hh))
+print("FAILS:", fails); sys.exit(1 if fails else 0)

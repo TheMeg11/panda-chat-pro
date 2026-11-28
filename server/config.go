@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-// AppVersion is shown in /api/health and the admin console.
+// AppVersion is shown in the admin console and the app footer.
 const AppVersion = "3.1.0"
 
 type Config struct {
@@ -48,6 +48,12 @@ type Config struct {
 	RegisterIPDaily      int
 	RegisterSubnetHourly int
 	RegisterGlobalHourly int
+
+	// Strict-Transport-Security (sent on HTTPS responses only); 0 disables.
+	HSTSMaxAge     int
+	HSTSSubdomains bool
+	// CSPReportOnly sends the document CSP as Content-Security-Policy-Report-Only.
+	CSPReportOnly bool
 }
 
 var cfg *Config
@@ -141,6 +147,9 @@ func loadConfig() *Config {
 	c.RegisterIPDaily = envInt("REGISTER_IP_DAILY", 10, 1, 100000)
 	c.RegisterSubnetHourly = envInt("REGISTER_SUBNET_HOURLY", 10, 1, 100000)
 	c.RegisterGlobalHourly = envInt("REGISTER_GLOBAL_HOURLY", 60, 0, 1000000)
+	c.HSTSMaxAge = envInt("HSTS_MAX_AGE", 31536000, 0, 63072000)
+	c.HSTSSubdomains = envBool("HSTS_INCLUDE_SUBDOMAINS", true)
+	c.CSPReportOnly = envBool("CSP_REPORT_ONLY", false)
 
 	c.AdminPath = strings.Trim(strings.TrimSpace(os.Getenv("ADMIN_PATH")), "/")
 	c.AdminUsername = strings.TrimSpace(os.Getenv("ADMIN_USERNAME"))

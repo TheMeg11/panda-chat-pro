@@ -394,10 +394,11 @@ func handleCaptcha(w http.ResponseWriter, r *http.Request) {
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
 	if err := db.Ping(); err != nil {
-		writeJSON(w, 503, A{"ok": false, "db": "down", "ver": AppVersion})
+		writeJSON(w, 503, A{"ok": false, "db": "down"})
 		return
 	}
-	writeJSON(w, 200, A{"ok": true, "db": "ready", "ver": AppVersion})
+	// No version here: the health check is unauthenticated (QA report F13).
+	writeJSON(w, 200, A{"ok": true, "db": "ready"})
 }
 
 // GET /api/account — settings page: sessions + 2FA state.

@@ -16,7 +16,7 @@
   --line-strong: #d9d5f0;
   --ink: #171a3c;
   --ink-2: #4a4e78;
-  --muted: #8287ab;
+  --muted: #676c92; /* ≥ 4.5:1 on surface, canvas and surface-2 (WCAG AA) */
   --faint: #9ea3c2;
   --accent: #5b3bff;
   --accent-2: #7d66ff;

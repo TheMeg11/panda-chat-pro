@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -157,5 +158,14 @@ func TestNormalizeAvatarKeepsSmallSquares(t *testing.T) {
 func TestNormalizeAvatarRejectsGarbage(t *testing.T) {
 	if _, err := normalizeAvatar([]byte("<svg onload=alert(1)>")); err == nil {
 		t.Fatal("non-image accepted")
+	}
+}
+
+func TestNormalizeAvatarRejectsDots(t *testing.T) {
+	if _, err := normalizeAvatar(encodePNG(t, 16, 16)); !errors.Is(err, errAvatarTooSmall) {
+		t.Fatalf("16x16 avatar: want errAvatarTooSmall, got %v", err)
+	}
+	if _, err := normalizeAvatar(encodePNG(t, 100, 100)); err != nil {
+		t.Fatalf("100x100 avatar must stay accepted (no 512 px floor): %v", err)
 	}
 }

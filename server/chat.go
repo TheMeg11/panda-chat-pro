@@ -340,7 +340,9 @@ func postMessage(room *Room, v Viewer, body string, replyTo int64, fileID string
 		var an, rb string
 		var fn sql.NullString
 		var del sql.NullInt64
-		if db.QueryRow(`SELECT id, author_name, body, file_name, deleted_at FROM messages WHERE id=? AND room_id=?`, replyTo, room.ID).Scan(&id, &an, &rb, &fn, &del) == nil {
+		// System notices (join/leave, "chat created", …) are not replyable;
+		// an invalid target is dropped exactly like an unknown id.
+		if db.QueryRow(`SELECT id, author_name, body, file_name, deleted_at FROM messages WHERE id=? AND room_id=? AND author_role<>'system'`, replyTo, room.ID).Scan(&id, &an, &rb, &fn, &del) == nil {
 			reply = id
 			replyRef = &ReplyRef{ID: id, AuthorName: an, Deleted: del.Valid}
 			if !del.Valid {
@@ -386,7 +388,19 @@ func postMessage(room *Room, v Viewer, body string, replyTo int64, fileID string
 	// no gap and apply the pushed message without re-fetching anything.
 	var prev int64
 	var sv int
+	dup := false
 	err := txAfter(func(t *sql.Tx) error {
+		// Idempotency (QA report F4): a retried send carries the same
+		// clientId — hand back the stored message instead of a second copy.
+		// Checked inside the write lock, so concurrent retries can't race.
+		if o.ClientID != "" {
+			var existing int64
+			if t.QueryRow(`SELECT id FROM messages WHERE room_id=? AND member_id=? AND client_id=? AND created_at>? ORDER BY id DESC LIMIT 1`,
+				room.ID, v.MemberID, o.ClientID, now-clientIDWindow.Milliseconds()).Scan(&existing) == nil {
+				m.ID, dup = existing, true
+				return errDuplicate
+			}
+		}
 		_ = t.QueryRow(`SELECT COALESCE(MAX(id),0) FROM messages WHERE room_id=?`, room.ID).Scan(&prev)
 		res, err := t.Exec(`INSERT INTO messages(room_id, member_id, author_name, author_role, source, body, gif_id, file_id, file_name, file_mime, file_size, reply_to_id, client_id, expires_at, encrypted, created_at)
 			VALUES(?,?,?,?,'web',?,?,?,?,?,?,?,?,?,?,?)`,
@@ -416,11 +430,21 @@ func postMessage(room *Room, v Viewer, body string, replyTo int64, fileID string
 		}
 		hub.pushMessage(room.ID, sv, prev, out, v.UserID, previewFor(m.Body, m.FileName, m.GifID, m.Encrypted))
 	})
+	if dup && errors.Is(err, errDuplicate) {
+		return m.ID, nil
+	}
 	if err != nil {
 		return 0, err
 	}
 	return m.ID, nil
 }
+
+// errDuplicate aborts the insert transaction of an already-stored clientId.
+var errDuplicate = errors.New("duplicate clientId")
+
+// clientIDWindow bounds the idempotency lookup (client ids are random, so
+// this only limits the index range scanned).
+const clientIDWindow = 24 * time.Hour
 
 // previewFor is the one-line chat-list preview of a message.
 func previewFor(body string, fileName, gif sql.NullString, encrypted bool) *LastMessage {
@@ -438,7 +462,9 @@ func previewFor(body string, fileName, gif sql.NullString, encrypted bool) *Last
 }
 
 func softDeleteMessage(roomID string, id int64, onlyMember string) bool {
-	q := `UPDATE messages SET deleted_at=?, body='' WHERE id=? AND room_id=? AND deleted_at IS NULL`
+	// System notices are never deletable one by one (the UI already shows
+	// canDelete=false for them — QA report F5); "clear history" still wipes them.
+	q := `UPDATE messages SET deleted_at=?, body='' WHERE id=? AND room_id=? AND deleted_at IS NULL AND author_role<>'system'`
 	args := []any{nowMs(), id, roomID}
 	if onlyMember != "" {
 		q += ` AND member_id=?`
