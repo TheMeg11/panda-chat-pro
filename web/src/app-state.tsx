@@ -52,17 +52,16 @@ export function applyLang(lang: Lang) {
 
 export function AppProvider({ children, fallback }: { children: ReactNode; fallback: ReactNode }) {
   const [me, setMe] = useState<Me | null>(null);
+  const [bootFailed, setBootFailed] = useState(false);
   const reload = useCallback(async () => {
-    for (let attempt = 0; ; attempt++) {
-      try {
-        const next = await getJSON<Me>("/api/me");
-        setMe(next);
-        applyLang(next.lang);
-        return;
-      } catch {
-        if (attempt >= 4) return;
-        await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
-      }
+    setBootFailed(false);
+    try {
+      const next = await getJSON<Me>("/api/me");
+      setMe(next);
+      applyLang(next.lang);
+    } catch {
+      // Keep existing session state and let the user retry an initial failure.
+      setBootFailed(true);
     }
   }, []);
   useEffect(() => {
@@ -101,6 +100,18 @@ export function AppProvider({ children, fallback }: { children: ReactNode; fallb
         : null,
     [me, reload],
   );
-  if (!value) return <>{fallback}</>;
+  if (!value) {
+    if (bootFailed) return (
+      <div className="grid min-h-dvh place-items-center p-6 text-center" role="alert">
+        <div>
+          <p>اتصال به سرور برقرار نشد. / Could not connect to the server.</p>
+          <button className="mt-4 rounded-lg border px-4 py-2" onClick={() => void reload()}>
+            تلاش مجدد / Try again
+          </button>
+        </div>
+      </div>
+    );
+    return <>{fallback}</>;
+  }
   return <AppCtx.Provider value={value}>{children}</AppCtx.Provider>;
 }
