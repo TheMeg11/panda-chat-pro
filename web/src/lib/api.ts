@@ -1,5 +1,6 @@
 import { navigate, refreshPage } from "@/compat/navigation";
 import type { ActionState } from "./utils";
+import { fetchReadWithRetry } from "./read-request";
 
 export type ActionResult = ActionState & { redirect?: string; reload?: boolean; refresh?: boolean };
 
@@ -58,7 +59,7 @@ export class HttpError extends Error {
 }
 
 export async function getJSON<T>(url: string, signal?: AbortSignal): Promise<T> {
-  const r = await fetch(url, { credentials: "same-origin", signal, headers: { accept: "application/json" } });
+  const r = await fetchReadWithRetry(url, signal);
   if (!r.ok) {
     let code = "unknown";
     try {

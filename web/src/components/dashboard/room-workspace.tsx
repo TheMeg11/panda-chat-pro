@@ -184,9 +184,16 @@ function RoomManagerModal({ open, onClose, room, members, owner }: Props & { ope
 
   useEffect(() => {
     if (!open || tab !== "members") return;
-    router.refresh();
-    const id = setInterval(() => router.refresh(), 60_000);
-    return () => clearInterval(id);
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === "visible") router.refresh();
+    };
+    refreshWhenVisible();
+    const id = setInterval(refreshWhenVisible, 60_000);
+    document.addEventListener("visibilitychange", refreshWhenVisible);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", refreshWhenVisible);
+    };
   }, [open, tab, router]);
 
   const tabs: Array<[Tab, LucideIcon, string]> = [
